@@ -6,8 +6,7 @@ use std::sync::{
 };
 use tauri::{
     webview::{Color, DownloadEvent, NewWindowResponse, WebviewWindow, WebviewWindowBuilder},
-    window::Theme,
-    Manager, WebviewUrl,
+    Manager, Theme, WebviewUrl,
 };
 use url::Url;
 
