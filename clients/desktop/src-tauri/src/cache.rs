@@ -1,0 +1,738 @@
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
+
+pub const TRUSTED_HOST: &str = "nightcord.esahhk.xyz";
+pub const TRUSTED_ORIGIN: &str = "https://nightcord.esahhk.xyz";
+
+const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
+const USER_AGENT: &str = "NightcordClient/2.7.0 (Windows)";
+
+const CORE_PATHS: &[&str] = &[
+    "/favicon.svg",
+    "/favicon-32x32.png",
+    "/apple-touch-icon.png",
+    "/k-avatar-512.png",
+    "/assets/avatars/enanan.png",
+    "/assets/avatars/amia.png",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncStatus {
+    Checking,
+    Downloading,
+    Verifying,
+    Updated,
+    UsingLocal,
+    OfflineCached,
+    FirstBootOffline,
+    UpdateFailed,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveBundle {
+    pub version_id: String,
+    pub version_dir: PathBuf,
+}
+
+#[derive(Debug, Clone)]
+pub struct SyncOutcome {
+    pub status: SyncStatus,
+    pub active: Option<ActiveBundle>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CurrentPointer {
+    active_version_id: String,
+    updated_at: u64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BundleManifest {
+    version_id: String,
+    origin: String,
+    created_at: u64,
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Debug)]
+pub struct FetchError {
+    pub message: String,
+    pub is_network: bool,
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.message)
+    }
+}
+
+pub fn prepare_on_launch<F>(cache_root: &Path, mut on_status: F) -> SyncOutcome
+where
+    F: FnMut(SyncStatus),
+{
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(Duration::from_secs(15))
+        .redirects(0)
+        .build();
+
+    prepare_with_fetcher(cache_root, &mut on_status, |asset_path| {
+        let full_url = format!("{TRUSTED_ORIGIN}{asset_path}");
+        let response = agent
+            .get(&full_url)
+            .set("User-Agent", USER_AGENT)
+            .set("Cache-Control", "no-cache")
+            .call()
+            .map_err(|err| match err {
+                ureq::Error::Transport(t) => FetchError {
+                    message: format!("Transport error fetching {asset_path}: {t}"),
+                    is_network: true,
+                },
+                ureq::Error::Status(code, _) => FetchError {
+                    message: format!("HTTP {code} fetching {asset_path}"),
+                    is_network: false,
+                },
+            })?;
+
+        let mut reader = response.into_reader().take((MAX_ASSET_BYTES + 1) as u64);
+        let mut buf = Vec::new();
+        reader.read_to_end(&mut buf).map_err(|e| FetchError {
+            message: format!("Read error fetching {asset_path}: {e}"),
+            is_network: true,
+        })?;
+        if buf.len() > MAX_ASSET_BYTES {
+            return Err(FetchError {
+                message: format!("Asset exceeds size cap: {asset_path}"),
+                is_network: false,
+            });
+        }
+        Ok(buf)
+    })
+}
+
+pub fn prepare_with_fetcher<F, Fetch>(
+    cache_root: &Path,
+    on_status: &mut F,
+    mut fetcher: Fetch,
+) -> SyncOutcome
+where
+    F: FnMut(SyncStatus),
+    Fetch: FnMut(&str) -> Result<Vec<u8>, FetchError>,
+{
+    let staging_dir = cache_root.join("staging");
+    let versions_dir = cache_root.join("versions");
+    let current_file = cache_root.join("current.json");
+
+    let _ = fs::create_dir_all(&staging_dir);
+    let _ = fs::create_dir_all(&versions_dir);
+
+    let existing_active = read_verified_active(&versions_dir, &current_file);
+
+    on_status(SyncStatus::Checking);
+
+    let mut stage_subdir: Option<PathBuf> = None;
+    let attempt: Result<SyncOutcome, (String, bool)> = (|| {
+        let index_bytes = fetcher("/").map_err(|e| (e.message, e.is_network))?;
+        validate_artifact("/index.html", &index_bytes).map_err(|m| (m, false))?;
+
+        let html_text = String::from_utf8_lossy(&index_bytes);
+        let index_sha = sha256_hex(&index_bytes);
+
+        let mut queue: VecDeque<String> = extract_assets_from_html(&html_text).into();
+        let mut visited: HashSet<String> = HashSet::new();
+        visited.insert("/index.html".to_string());
+
+        let mut downloaded: HashMap<String, Vec<u8>> = HashMap::new();
+        downloaded.insert("/index.html".to_string(), index_bytes);
+
+        on_status(SyncStatus::Downloading);
+
+        while let Some(next_path) = queue.pop_front() {
+            if !visited.insert(next_path.clone()) {
+                continue;
+            }
+            let body = fetcher(&next_path).map_err(|e| (e.message, e.is_network))?;
+            validate_artifact(&next_path, &body).map_err(|m| (m, false))?;
+
+            let lower = next_path.to_ascii_lowercase();
+            if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".css") {
+                let text = String::from_utf8_lossy(&body);
+                for extra in extract_assets_from_code(&text) {
+                    if !visited.contains(&extra) {
+                        queue.push_back(extra);
+                    }
+                }
+            }
+            downloaded.insert(next_path, body);
+        }
+
+        on_status(SyncStatus::Verifying);
+
+        let mut file_hashes = BTreeMap::new();
+        for (asset_path, bytes) in &downloaded {
+            file_hashes.insert(asset_path.clone(), sha256_hex(bytes));
+        }
+
+        let new_version_id = compute_version_id(&index_sha, &file_hashes);
+        if let Some(ref cur) = existing_active {
+            if cur.version_id == new_version_id && verify_version_dir(&cur.version_dir) {
+                let _ = write_current_pointer(&current_file, &new_version_id);
+                on_status(SyncStatus::UsingLocal);
+                return Ok(SyncOutcome {
+                    status: SyncStatus::UsingLocal,
+                    active: Some(cur.clone()),
+                });
+            }
+        }
+
+        let stage_path = staging_dir.join(format!("{new_version_id}-{}", epoch_millis()));
+        fs::create_dir_all(&stage_path).map_err(|e| (format!("Create stage dir failed: {e}"), false))?;
+        stage_subdir = Some(stage_path.clone());
+
+        for (asset_path, bytes) in &downloaded {
+            let dest = safe_resolve_inside(&stage_path, asset_path)
+                .ok_or_else(|| (format!("Unsafe asset path rejected: {asset_path}"), false))?;
+            if let Some(parent) = dest.parent() {
+                fs::create_dir_all(parent).map_err(|e| (format!("Create parent failed: {e}"), false))?;
+            }
+            fs::write(&dest, bytes).map_err(|e| (format!("Write staged file failed: {e}"), false))?;
+        }
+
+        let manifest = BundleManifest {
+            version_id: new_version_id.clone(),
+            origin: TRUSTED_ORIGIN.to_string(),
+            created_at: epoch_millis(),
+            files: file_hashes,
+        };
+        let manifest_json = serde_json::to_vec_pretty(&manifest)
+            .map_err(|e| (format!("Serialize manifest failed: {e}"), false))?;
+        fs::write(stage_path.join("manifest.json"), manifest_json)
+            .map_err(|e| (format!("Write manifest failed: {e}"), false))?;
+
+        let final_version_dir = versions_dir.join(&new_version_id);
+        if final_version_dir.exists() {
+            let _ = fs::remove_dir_all(&final_version_dir);
+        }
+        fs::rename(&stage_path, &final_version_dir)
+            .map_err(|e| (format!("Promote staged version failed: {e}"), false))?;
+        stage_subdir = None;
+
+        if !verify_version_dir(&final_version_dir) {
+            let _ = fs::remove_dir_all(&final_version_dir);
+            return Err(("Promoted bundle failed SHA-256 verification".to_string(), false));
+        }
+
+        write_current_pointer(&current_file, &new_version_id)
+            .map_err(|e| (format!("Commit current.json failed: {e}"), false))?;
+
+        prune_old_versions(&versions_dir, &new_version_id);
+
+        on_status(SyncStatus::Updated);
+        Ok(SyncOutcome {
+            status: SyncStatus::Updated,
+            active: Some(ActiveBundle {
+                version_id: new_version_id,
+                version_dir: final_version_dir,
+            }),
+        })
+    })();
+
+    match attempt {
+        Ok(outcome) => outcome,
+        Err((_err_msg, is_network)) => {
+            if let Some(stage_path) = stage_subdir {
+                let _ = fs::remove_dir_all(stage_path);
+            }
+            if let Some(cur) = existing_active {
+                let status = if is_network {
+                    SyncStatus::OfflineCached
+                } else {
+                    SyncStatus::UpdateFailed
+                };
+                on_status(status);
+                SyncOutcome {
+                    status,
+                    active: Some(cur),
+                }
+            } else {
+                on_status(SyncStatus::FirstBootOffline);
+                SyncOutcome {
+                    status: SyncStatus::FirstBootOffline,
+                    active: None,
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_cached_file(active: &ActiveBundle, request_url: &str) -> Option<(Vec<u8>, &'static str)> {
+    let parsed = Url::parse(request_url).ok()?;
+    if !parsed.scheme().eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if !host.eq_ignore_ascii_case(TRUSTED_HOST) {
+        return None;
+    }
+    if !matches!(parsed.port(), None | Some(443)) {
+        return None;
+    }
+
+    let raw_path = parsed.path();
+    if raw_path == "/api" || raw_path.starts_with("/api/") {
+        return None;
+    }
+    if has_unsafe_segments(raw_path) {
+        return None;
+    }
+
+    let lookup_path = if raw_path.is_empty() || raw_path == "/" {
+        "/index.html"
+    } else {
+        raw_path
+    };
+
+    if let Some(candidate) = safe_resolve_inside(&active.version_dir, lookup_path) {
+        if candidate.is_file() {
+            if let Ok(bytes) = fs::read(&candidate) {
+                return Some((bytes, guess_mime_type(lookup_path)));
+            }
+        }
+    }
+
+    // SPA route fallback (e.g. /ai, /template) served cleanly under same trusted origin.
+    let last_segment = raw_path.rsplit('/').next().unwrap_or("");
+    if !last_segment.contains('.') {
+        let index_file = safe_resolve_inside(&active.version_dir, "/index.html")?;
+        if index_file.is_file() {
+            let bytes = fs::read(&index_file).ok()?;
+            return Some((bytes, "text/html; charset=utf-8"));
+        }
+    }
+
+    None
+}
+
+fn read_verified_active(versions_dir: &Path, current_file: &Path) -> Option<ActiveBundle> {
+    let raw = fs::read_to_string(current_file).ok()?;
+    let ptr: CurrentPointer = serde_json::from_str(&raw).ok()?;
+    if ptr.active_version_id.is_empty()
+        || ptr.active_version_id.contains('/')
+        || has_unsafe_segments(&ptr.active_version_id)
+    {
+        return None;
+    }
+    let version_dir = versions_dir.join(&ptr.active_version_id);
+    if !verify_version_dir(&version_dir) {
+        return None;
+    }
+    Some(ActiveBundle {
+        version_id: ptr.active_version_id,
+        version_dir,
+    })
+}
+
+fn verify_version_dir(version_dir: &Path) -> bool {
+    if !version_dir.is_dir() {
+        return false;
+    }
+    let manifest_raw = match fs::read_to_string(version_dir.join("manifest.json")) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let manifest: BundleManifest = match serde_json::from_str(&manifest_raw) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if !manifest.files.contains_key("/index.html") {
+        return false;
+    }
+    for (asset_path, expected_sha) in &manifest.files {
+        let Some(disk_path) = safe_resolve_inside(version_dir, asset_path) else {
+            return false;
+        };
+        let Ok(bytes) = fs::read(&disk_path) else {
+            return false;
+        };
+        if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha) {
+            return false;
+        }
+    }
+    true
+}
+
+fn write_current_pointer(current_file: &Path, version_id: &str) -> std::io::Result<()> {
+    let ptr = CurrentPointer {
+        active_version_id: version_id.to_string(),
+        updated_at: epoch_millis(),
+    };
+    let payload = serde_json::to_vec_pretty(&ptr).map_err(std::io::Error::other)?;
+    let tmp = current_file.with_extension(format!("json.tmp-{}", epoch_millis()));
+    fs::write(&tmp, payload)?;
+    if current_file.exists() {
+        let _ = fs::remove_file(current_file);
+    }
+    if let Err(e) = fs::rename(&tmp, current_file) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn prune_old_versions(versions_dir: &Path, keep_version_id: &str) {
+    let Ok(entries) = fs::read_dir(versions_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if name.to_string_lossy() != keep_version_id {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
+fn validate_artifact(asset_path: &str, bytes: &[u8]) -> Result<(), String> {
+    if bytes.is_empty() {
+        return Err(format!("Empty response body for {asset_path}"));
+    }
+    if asset_path == "/index.html" || asset_path == "/" {
+        let html = String::from_utf8_lossy(bytes);
+        if !html.contains("id=\"root\"") && !html.contains("id='root'") {
+            return Err("Remote index.html is missing Nightcord #root container".to_string());
+        }
+        if !html.to_ascii_lowercase().contains("<script") {
+            return Err("Remote index.html is missing JavaScript bundle entry".to_string());
+        }
+    } else {
+        let lower = asset_path.to_ascii_lowercase();
+        if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".css") {
+            let prefix_len = bytes.len().min(256);
+            let prefix = String::from_utf8_lossy(&bytes[..prefix_len])
+                .trim_start()
+                .to_ascii_lowercase();
+            if prefix.starts_with("<!doctype html") || prefix.starts_with("<html") {
+                return Err(format!("Unexpected HTML fallback payload for {asset_path}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn extract_assets_from_html(html: &str) -> Vec<String> {
+    let mut out: HashSet<String> = CORE_PATHS.iter().map(|s| (*s).to_string()).collect();
+    for attr in ["src=", "href=", "content="] {
+        let mut cursor = html;
+        while let Some(pos) = find_ascii_case_insensitive(cursor, attr) {
+            let after = cursor[pos + attr.len()..].trim_start();
+            let quote = after.bytes().next();
+            if quote == Some(b'"') || quote == Some(b'\'') {
+                let q = quote.unwrap() as char;
+                if let Some(end) = after[1..].find(q) {
+                    let val = &after[1..1 + end];
+                    if let Some(norm) = normalize_same_origin_path(val) {
+                        if norm != "/" && (norm.starts_with("/assets/") || has_static_ext(&norm)) {
+                            out.insert(norm);
+                        }
+                    }
+                    cursor = &after[2 + end..];
+                    continue;
+                }
+            }
+            cursor = &cursor[pos + attr.len()..];
+        }
+    }
+    let mut sorted: Vec<String> = out.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+fn extract_assets_from_code(code: &str) -> Vec<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    for prefix in ["/assets/", "./"] {
+        let mut idx = 0;
+        while let Some(found) = code[idx..].find(prefix) {
+            let start = idx + found;
+            let bytes = code.as_bytes();
+            let prev_ok = start > 0 && matches!(bytes[start - 1], b'"' | b'\'' | b'`');
+            if prev_ok {
+                let quote = bytes[start - 1];
+                if let Some(rel_end) = code[start..].bytes().position(|b| b == quote) {
+                    let candidate = &code[start..start + rel_end];
+                    let mapped = if let Some(rest) = candidate.strip_prefix("./") {
+                        format!("/assets/{rest}")
+                    } else {
+                        candidate.to_string()
+                    };
+                    if let Some(norm) = normalize_same_origin_path(&mapped) {
+                        if has_static_ext(&norm) {
+                            out.insert(norm);
+                        }
+                    }
+                }
+            }
+            idx = start + prefix.len();
+        }
+    }
+
+    // Extract CSS url(...) references
+    let mut cursor = code;
+    while let Some(pos) = find_ascii_case_insensitive(cursor, "url(") {
+        let after = &cursor[pos + 4..];
+        if let Some(close) = after.find(')') {
+            let raw = after[..close].trim().trim_matches('"').trim_matches('\'');
+            if let Some(norm) = normalize_same_origin_path(raw) {
+                if has_static_ext(&norm) {
+                    out.insert(norm);
+                }
+            }
+            cursor = &after[close + 1..];
+        } else {
+            break;
+        }
+    }
+
+    let mut sorted: Vec<String> = out.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+fn find_ascii_case_insensitive(haystack: &str, needle: &str) -> Option<usize> {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return None;
+    }
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    h.windows(n.len()).position(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(a, b)| a.to_ascii_lowercase() == b.to_ascii_lowercase())
+    })
+}
+
+fn has_static_ext(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    [
+        ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff2",
+        ".woff", ".ttf", ".json", ".txt",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+pub fn normalize_same_origin_path(raw_ref: &str) -> Option<String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('?') {
+        return None;
+    }
+    if has_unsafe_segments(trimmed) {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("data:")
+        || lower.starts_with("blob:")
+        || lower.starts_with("javascript:")
+        || lower.starts_with("mailto:")
+        || lower.starts_with("http://")
+        || trimmed.starts_with("//")
+    {
+        return None;
+    }
+
+    let base = Url::parse(&format!("{TRUSTED_ORIGIN}/")).ok()?;
+    let resolved = base.join(trimmed).ok()?;
+    if !resolved.scheme().eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if !resolved
+        .host_str()
+        .map(|h| h.eq_ignore_ascii_case(TRUSTED_HOST))
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    if !matches!(resolved.port(), None | Some(443)) {
+        return None;
+    }
+    let path = resolved.path();
+    if path == "/api" || path.starts_with("/api/") || has_unsafe_segments(path) {
+        return None;
+    }
+    Some(if path.is_empty() { "/".to_string() } else { path.to_string() })
+}
+
+fn has_unsafe_segments(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("..") || lower.contains("%2e") || lower.contains('\\') || lower.contains("%5c")
+}
+
+fn safe_resolve_inside(root: &Path, request_path: &str) -> Option<PathBuf> {
+    if has_unsafe_segments(request_path) {
+        return None;
+    }
+    let trimmed = request_path.trim_start_matches('/');
+    let rel = if trimmed.is_empty() { "index.html" } else { trimmed };
+    let rel_path = Path::new(rel);
+    for comp in rel_path.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return None;
+        }
+    }
+    Some(root.join(rel_path))
+}
+
+fn compute_version_id(index_sha: &str, hashes: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("index:{index_sha}\n").as_bytes());
+    for (k, v) in hashes {
+        hasher.update(format!("{k}:{v}\n").as_bytes());
+    }
+    let hex = format!("{:x}", hasher.finalize());
+    format!("v-{}", &hex[..16])
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+fn epoch_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn guess_mime_type(asset_path: &str) -> &'static str {
+    let lower = asset_path.to_ascii_lowercase();
+    if lower.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
+        "application/javascript; charset=utf-8"
+    } else if lower.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if lower.ends_with(".svg") {
+        "image/svg+xml"
+    } else if lower.ends_with(".png") {
+        "image/png"
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower.ends_with(".webp") {
+        "image/webp"
+    } else if lower.ends_with(".ico") {
+        "image/x-icon"
+    } else if lower.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if lower.ends_with(".woff2") {
+        "font/woff2"
+    } else if lower.ends_with(".woff") {
+        "font/woff"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mock_bundle_response(
+        path: &str,
+        js_name: &str,
+        css_name: &str,
+        fail_path: Option<&str>,
+    ) -> Result<Vec<u8>, FetchError> {
+        if let Some(fp) = fail_path {
+            if path == fp {
+                return Err(FetchError {
+                    message: format!("Simulated failure on {path}"),
+                    is_network: false,
+                });
+            }
+        }
+        match path {
+            "/" => Ok(format!(
+                r#"<!doctype html><html><head><script type="module" src="{js_name}"></script><link rel="stylesheet" href="{css_name}"></head><body><div id="root"></div></body></html>"#
+            )
+            .into_bytes()),
+            p if p == js_name => Ok(
+                br#"console.log("/assets/avatars/enanan.png", "/assets/avatars/amia.png");"#.to_vec(),
+            ),
+            p if p == css_name => Ok(b"body{background:#51476A;}".to_vec()),
+            p => Ok(format!("asset:{p}:{js_name}").into_bytes()),
+        }
+    }
+
+    #[test]
+    fn offline_first_boot_is_blocked_and_partial_update_preserves_previous() {
+        let tmp = std::env::temp_dir().join(format!("nc-rust-cache-{}", epoch_millis()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let mut statuses = Vec::new();
+        let first_offline = prepare_with_fetcher(
+            &tmp,
+            &mut |s| statuses.push(s),
+            |_p| {
+                Err(FetchError {
+                    message: "Offline".to_string(),
+                    is_network: true,
+                })
+            },
+        );
+        assert_eq!(first_offline.status, SyncStatus::FirstBootOffline);
+        assert!(first_offline.active.is_none());
+        assert!(!tmp.join("current.json").exists());
+
+        let online_v1 = prepare_with_fetcher(
+            &tmp,
+            &mut |_| {},
+            |p| mock_bundle_response(p, "/assets/index-111.js", "/assets/index-111.css", None),
+        );
+        assert_eq!(online_v1.status, SyncStatus::Updated);
+        let active_v1 = online_v1.active.expect("v1 active");
+
+        let partial_fail_v2 = prepare_with_fetcher(
+            &tmp,
+            &mut |_| {},
+            |p| {
+                mock_bundle_response(
+                    p,
+                    "/assets/index-222.js",
+                    "/assets/index-222.css",
+                    Some("/assets/index-222.js"),
+                )
+            },
+        );
+        assert_eq!(partial_fail_v2.status, SyncStatus::UpdateFailed);
+        assert_eq!(
+            partial_fail_v2.active.as_ref().unwrap().version_id,
+            active_v1.version_id
+        );
+
+        let offline_after = prepare_with_fetcher(
+            &tmp,
+            &mut |_| {},
+            |_p| {
+                Err(FetchError {
+                    message: "No network".to_string(),
+                    is_network: true,
+                })
+            },
+        );
+        assert_eq!(offline_after.status, SyncStatus::OfflineCached);
+        let resolved = resolve_cached_file(&active_v1, "https://nightcord.esahhk.xyz/assets/index-111.js");
+        assert!(resolved.is_some());
+        assert!(resolve_cached_file(&active_v1, "https://nightcord.esahhk.xyz/api/hit").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

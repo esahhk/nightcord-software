@@ -1,0 +1,21 @@
+{
+  "name": "nightcord-android-client",
+  "version": "2.7.0",
+  "private": true,
+  "description": "Capacitor Android wrapper for Nightcord",
+  "scripts": {
+    "sync": "cap sync android",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@capacitor/android": "^8.3.8",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/core": "^8.3.8",
+    "@capacitor/splash-screen": "^8.0.2",
+    "@capacitor/status-bar": "^8.0.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.3.8",
+    "typescript": "^5.8.3"
+  }
+}

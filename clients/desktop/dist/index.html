@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="ja">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nightcord</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #51476a;
+        color: #efebf5;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans JP", "Noto Sans SC", sans-serif;
+        display: flex;
+        flex-direction: column;
+        overflow: hidden;
+        user-select: none;
+      }
+      .topbar {
+        height: 28px;
+        background: #3e365b;
+        border-bottom: 1px solid #29203b;
+        display: flex;
+        align-items: center;
+        justify-content: flex-end;
+        padding: 0 14px;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      .dot {
+        width: 11px;
+        height: 11px;
+        border-radius: 50%;
+      }
+      .main {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px;
+      }
+      .card {
+        width: 100%;
+        max-width: 410px;
+        background: #3e365b;
+        border: 1px solid #6b6483;
+        border-radius: 12px;
+        padding: 26px 22px;
+        text-align: center;
+        box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45);
+      }
+      h1 {
+        margin: 14px 0 8px;
+        font-size: 16px;
+        font-weight: 700;
+        color: #ffffff;
+      }
+      p {
+        margin: 0;
+        font-size: 13px;
+        line-height: 1.65;
+        color: #dcd7e5;
+      }
+      .actions {
+        margin-top: 18px;
+        display: none;
+      }
+      .actions.visible {
+        display: block;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        height: 36px;
+        padding: 0 22px;
+        border-radius: 6px;
+        border: 1px solid #7d7694;
+        background: #51476a;
+        color: #ffffff;
+        font-size: 13px;
+        font-weight: 700;
+        cursor: pointer;
+      }
+      .btn:hover {
+        background: #6b6483;
+      }
+      .url {
+        margin-top: 14px;
+        font-size: 11px;
+        color: #a8a0b9;
+        word-break: break-all;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="topbar" aria-hidden="true">
+      <span class="dot" style="background: #45ddfd"></span>
+      <span class="dot" style="background: #ffdd57"></span>
+      <span class="dot" style="background: #fe55a8"></span>
+    </div>
+    <main class="main">
+      <section class="card" role="status" aria-live="polite">
+        <svg width="52" height="52" viewBox="0 0 100 100" aria-hidden="true">
+          <circle cx="50" cy="50" r="50" fill="#8E4390" />
+          <path
+            fill-rule="evenodd"
+            d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z"
+            fill="#FFFFFF"
+          />
+          <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
+          <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
+        </svg>
+        <h1 id="status-title">正在检查更新</h1>
+        <p id="status-desc">25時、ナイトコードで。正在核对最新网页版本…</p>
+        <div id="retry-wrap" class="actions">
+          <button id="retry-btn" type="button" class="btn">再試行 / 重试 / Retry</button>
+        </div>
+        <div class="url">https://nightcord.esahhk.xyz/</div>
+      </section>
+    </main>
+    <script>
+      (function () {
+        var titleEl = document.getElementById('status-title');
+        var descEl = document.getElementById('status-desc');
+        var retryWrapEl = document.getElementById('retry-wrap');
+        var retryBtn = document.getElementById('retry-btn');
+
+        var lang = (navigator.language || '').toLowerCase();
+        var bucket = lang.indexOf('zh') === 0 ? 'zh' : lang.indexOf('ja') === 0 ? 'ja' : 'en';
+
+        var COPY = {
+          zh: {
+            checking: ['正在检查更新', '25時、ナイトコードで。正在核对最新网页版本…'],
+            downloading: ['正在下载更新', '正在下载 Nightcord 完整网页资源并构建本地离线缓存…'],
+            verifying: ['正在验证网页资源', '正在校验 SHA-256 资源完整性，完成后自动切换…'],
+            updated: ['更新完成', '已完成最新版缓存校验，正在进入 Nightcord…'],
+            using_local: ['正在使用本地版本', '当前本地版本已是最新，正在打开 Nightcord…'],
+            offline_cached: ['当前离线，正在使用本地版本', '离线状态下已安全载入上次完整校验通过的版本。'],
+            update_failed: ['更新失败，继续使用上次版本', '新版本未完整获取，已自动保留并使用上次可用版本。'],
+            first_boot_offline: ['首次启动需要联网', '尚未保存完整离线网页版本。请连接网络完成首次资源下载与校验后重试。'],
+            retry: '重新连接',
+          },
+          ja: {
+            checking: ['アップデートを確認中', '最新の Nightcord Web バージョンを確認しています…'],
+            downloading: ['アップデートをダウンロード中', '完全な Web リソースを取得してローカルに保存しています…'],
+            verifying: ['リソースを検証中', 'SHA-256 整合性を検証しています…'],
+            updated: ['アップデート完了', '検証済みの最新バージョンを開いています…'],
+            using_local: ['ローカル版を使用中', '保存済みバージョンが最新です。Nightcord を開いています…'],
+            offline_cached: ['オフライン・保存済みバージョンを使用', '前回の検証済みバージョンをローカルから読み込みます。'],
+            update_failed: ['更新失敗・前回のバージョンで続行', '新バージョンの取得に失敗したため、前回のキャッシュを維持します。'],
+            first_boot_offline: ['初回起動時はインターネット接続が必要です', '完全なオフラインデータ未保存のため起動できません。接続後に再試行してください。'],
+            retry: '再試行',
+          },
+          en: {
+            checking: ['Checking for updates', 'Checking Nightcord for a newer web bundle…'],
+            downloading: ['Downloading update', 'Saving complete web assets for offline availability…'],
+            verifying: ['Verifying web assets', 'Checking bundle integrity before switching versions…'],
+            updated: ['Update complete', 'Opening the verified Nightcord bundle…'],
+            using_local: ['Using local version', 'Local verified bundle is already up to date…'],
+            offline_cached: ['Offline — using local version', 'Loading your last complete verified Nightcord bundle.'],
+            update_failed: ['Update failed — using previous version', 'Incomplete update discarded; keeping your last working version.'],
+            first_boot_offline: ['Internet Required on First Launch', 'Connect to download and verify Nightcord once before using offline mode.'],
+            retry: 'Retry',
+          },
+        };
+
+        var dict = COPY[bucket];
+        retryBtn.textContent = dict.retry;
+
+        window.__ncSetBootStatus = function (code) {
+          var pair = dict[code] || dict.checking;
+          titleEl.textContent = pair[0];
+          descEl.textContent = pair[1];
+          if (code === 'first_boot_offline') {
+            retryWrapEl.classList.add('visible');
+          } else {
+            retryWrapEl.classList.remove('visible');
+          }
+        };
+
+        window.__ncSetBootStatus('checking');
+
+        retryBtn.addEventListener('click', function () {
+          window.__ncSetBootStatus('checking');
+          window.location.href = window.location.pathname + '?nc_retry=' + Date.now();
+        });
+      })();
+    </script>
+  </body>
+</html>

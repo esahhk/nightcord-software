@@ -1,0 +1,14 @@
+{
+  "name": "nightcord-desktop-client",
+  "version": "2.7.0",
+  "private": true,
+  "description": "Tauri 2 Windows desktop wrapper for Nightcord",
+  "scripts": {
+    "tauri": "tauri",
+    "icons": "tauri icon",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.13.0"
+  }
+}

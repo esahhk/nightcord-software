@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="colorPrimary">#3E365B</color>
+    <color name="colorPrimaryDark">#3E365B</color>
+    <color name="colorAccent">#45DDFD</color>
+    <color name="nightcord_chrome">#3E365B</color>
+    <color name="nightcord_surface">#51476A</color>
+    <color name="ic_launcher_background">#8E4390</color>
+</resources>

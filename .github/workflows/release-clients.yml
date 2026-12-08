@@ -1,0 +1,267 @@
+name: Build & Release Nightcord Clients
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Client release version name (semver X.Y.Z)'
+        required: false
+        default: '2.7.0'
+      version_code:
+        description: 'Android integer versionCode override (optional)'
+        required: false
+        default: ''
+      publish_release:
+        description: 'Publish GitHub Release for workflow_dispatch run'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-clients-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-android:
+    name: Android Release (APK & AAB)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: clients/android/package-lock.json
+
+      - name: Setup Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Install Android wrapper dependencies
+        working-directory: clients/android
+        run: npm ci
+
+      - name: Run client integrity, TypeScript, and offline bundle unit tests
+        run: |
+          npm run build
+          npm --prefix clients/android run typecheck
+
+      - name: Sync Capacitor Android project
+        working-directory: clients/android
+        run: npx cap sync android
+
+      - name: Resolve release metadata and validate signing secrets
+        id: meta
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="${{ github.event.inputs.version_name }}"
+          fi
+          RAW_VER="${RAW_VER:-2.7.0}"
+          if [[ ! "${RAW_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version name: ${RAW_VER}" >&2
+            exit 1
+          fi
+
+          VER_CODE="${{ github.event.inputs.version_code }}"
+          if [[ -z "${VER_CODE}" ]]; then
+            VER_CODE="${{ github.run_number }}"
+          fi
+          if [[ ! "${VER_CODE}" =~ ^[0-9]+$ ]] || [[ "${VER_CODE}" -lt 1 ]]; then
+            echo "Invalid Android versionCode: ${VER_CODE}" >&2
+            exit 1
+          fi
+
+          if [[ -z "${KEYSTORE_B64}" || -z "${KEYSTORE_PASS}" || -z "${KEY_ALIAS}" || -z "${KEY_PASS}" ]]; then
+            echo "Missing required Android signing secrets: ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD." >&2
+            exit 1
+          fi
+
+          echo "version_name=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+
+      - name: Decode Android release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${RUNNER_TEMP}/nightcord-release.jks"
+          chmod 600 "${RUNNER_TEMP}/nightcord-release.jks"
+
+      - name: Build signed Release APK and AAB
+        working-directory: clients/android/android
+        env:
+          NIGHTCORD_KEYSTORE_FILE: ${{ runner.temp }}/nightcord-release.jks
+          NIGHTCORD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          NIGHTCORD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          NIGHTCORD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          NIGHTCORD_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          NIGHTCORD_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease bundleRelease --no-daemon
+
+      - name: Collect Android Release artifacts
+        run: |
+          mkdir -p "${RUNNER_TEMP}/android-dist"
+          VER="${{ steps.meta.outputs.version_name }}"
+          cp clients/android/android/app/build/outputs/apk/release/app-release.apk "${RUNNER_TEMP}/android-dist/Nightcord-v${VER}-android-release.apk"
+          cp clients/android/android/app/build/outputs/bundle/release/app-release.aab "${RUNNER_TEMP}/android-dist/Nightcord-v${VER}-android-release.aab"
+
+      - name: Shred temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/nightcord-release.jks"
+
+      - name: Upload Android Release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightcord-android-release
+          path: |
+            ${{ runner.temp }}/android-dist/*.apk
+            ${{ runner.temp }}/android-dist/*.aab
+          if-no-files-found: error
+
+  build-windows:
+    name: Windows x64 Release (EXE & MSI)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: clients/desktop/package-lock.json
+
+      - name: Setup Rust stable toolchain (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Rust build dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+
+      - name: Install Tauri CLI dependencies
+        working-directory: clients/desktop
+        run: npm ci
+
+      - name: Run Rust offline cache unit tests
+        working-directory: clients/desktop/src-tauri
+        run: cargo test --target x86_64-pc-windows-msvc
+
+      - name: Resolve Windows release version
+        id: win_meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            $ver = "${{ github.ref_name }}".Substring(1)
+          } else {
+            $ver = "${{ github.event.inputs.version_name }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "2.7.0" }
+          if ($ver -notmatch '^\d+\.\d+\.\d+$') {
+            Write-Error "Windows MSI/NSIS version must be numeric X.Y.Z semver: $ver"
+            exit 1
+          }
+          "version_name=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+
+      - name: Build Windows x64 NSIS EXE and WiX MSI
+        working-directory: clients/desktop
+        shell: pwsh
+        run: |
+          $cfgPath = Join-Path $env:RUNNER_TEMP "tauri-version.json"
+          @{ version = "${{ steps.win_meta.outputs.version_name }}" } | ConvertTo-Json -Compress | Set-Content -Path $cfgPath -Encoding utf8NoBOM
+          npx tauri build --ci --target x86_64-pc-windows-msvc --config $cfgPath
+
+      - name: Collect Windows x64 installers
+        shell: pwsh
+        run: |
+          $distDir = Join-Path $env:RUNNER_TEMP "windows-dist"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          $ver = "${{ steps.win_meta.outputs.version_name }}"
+          $nsis = Get-ChildItem -Path "clients/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/nsis/*.exe" | Select-Object -First 1
+          $msi  = Get-ChildItem -Path "clients/desktop/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi" | Select-Object -First 1
+          if (-not $nsis -or -not $msi) {
+            Write-Error "Expected NSIS EXE and WiX MSI installers were not generated."
+            exit 1
+          }
+          Copy-Item $nsis.FullName (Join-Path $distDir "Nightcord-v$ver-windows-x64-setup.exe")
+          Copy-Item $msi.FullName  (Join-Path $distDir "Nightcord-v$ver-windows-x64.msi")
+
+      - name: Upload Windows x64 Release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightcord-windows-x64-release
+          path: |
+            ${{ runner.temp }}/windows-dist/*.exe
+            ${{ runner.temp }}/windows-dist/*.msi
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-windows]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download Android Release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nightcord-android-release
+          path: release-assets
+
+      - name: Download Windows x64 Release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nightcord-windows-x64-release
+          path: release-assets
+
+      - name: Resolve release tag
+        id: rel
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            VER="${{ github.event.inputs.version_name }}"
+            TAG="v${VER:-2.7.0}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.rel.outputs.tag }}
+          name: Nightcord ${{ steps.rel.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            release-assets/*.apk
+            release-assets/*.aab
+            release-assets/*.exe
+            release-assets/*.msi

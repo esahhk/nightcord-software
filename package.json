@@ -1,0 +1,13 @@
+{
+  "name": "nightcord-clients",
+  "version": "2.7.0",
+  "private": true,
+  "type": "module",
+  "description": "Independent Android (Capacitor 8) and Windows x64 (Tauri 2) desktop clients for Nightcord.",
+  "scripts": {
+    "dev": "node clients/shared/dev-preview.mjs",
+    "test": "node --test clients/shared/offline-bundle-core.test.mjs",
+    "lint": "node clients/shared/verify-clients.mjs",
+    "build": "npm run lint && npm test"
+  }
+}

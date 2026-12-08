@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal locked-down capability: remote Nightcord page has zero Tauri IPC/FS/Shell access.",
+  "windows": ["main"],
+  "permissions": []
+}

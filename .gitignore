@@ -1,0 +1,23 @@
+.DS_Store
+*.log
+.env*
+node_modules/
+
+# Android local config & signing secrets
+clients/android/node_modules/
+clients/android/android/.gradle/
+clients/android/android/build/
+clients/android/android/app/build/
+clients/android/android/captures/
+clients/android/android/local.properties
+clients/android/android/keystore.properties
+*.jks
+*.keystore
+
+# Windows Tauri build artifacts
+clients/desktop/node_modules/
+clients/desktop/src-tauri/target/
+clients/desktop/src-tauri/gen/
+
+# Temporary Playwright / test artifacts
+.playwright-cli/

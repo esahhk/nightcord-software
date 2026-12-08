@@ -1,0 +1,103 @@
+apply plugin: 'com.android.application'
+
+def keystorePropertiesFile = rootProject.file("keystore.properties")
+def keystoreProperties = new Properties()
+if (keystorePropertiesFile.exists()) {
+    keystoreProperties.load(new FileInputStream(keystorePropertiesFile))
+}
+
+def envKeystorePath = System.getenv("NIGHTCORD_KEYSTORE_FILE") ?: keystoreProperties.getProperty("storeFile")
+def envKeystorePassword = System.getenv("NIGHTCORD_KEYSTORE_PASSWORD") ?: keystoreProperties.getProperty("storePassword")
+def envKeyAlias = System.getenv("NIGHTCORD_KEY_ALIAS") ?: keystoreProperties.getProperty("keyAlias")
+def envKeyPassword = System.getenv("NIGHTCORD_KEY_PASSWORD") ?: keystoreProperties.getProperty("keyPassword")
+def hasReleaseSigning = (
+    envKeystorePath != null && !envKeystorePath.trim().isEmpty() &&
+    file(envKeystorePath).exists() &&
+    envKeystorePassword != null && !envKeystorePassword.isEmpty() &&
+    envKeyAlias != null && !envKeyAlias.trim().isEmpty() &&
+    envKeyPassword != null && !envKeyPassword.isEmpty()
+)
+
+def appVersionCode = (System.getenv("NIGHTCORD_VERSION_CODE") ?: "1").toInteger()
+def appVersionName = System.getenv("NIGHTCORD_VERSION_NAME") ?: "2.7.0"
+
+android {
+    namespace = "xyz.esahhk.nightcord"
+    compileSdk = rootProject.ext.compileSdkVersion
+    defaultConfig {
+        applicationId "xyz.esahhk.nightcord"
+        minSdkVersion rootProject.ext.minSdkVersion
+        targetSdkVersion rootProject.ext.targetSdkVersion
+        versionCode appVersionCode
+        versionName appVersionName
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
+        aaptOptions {
+            ignoreAssetsPattern = '!.svn:!.git:!.ds_store:!*.scc:.*:!CVS:!thumbs.db:!picasa.ini:!*~'
+        }
+    }
+
+    signingConfigs {
+        if (hasReleaseSigning) {
+            release {
+                storeFile file(envKeystorePath)
+                storePassword envKeystorePassword
+                keyAlias envKeyAlias
+                keyPassword envKeyPassword
+                enableV1Signing true
+                enableV2Signing true
+                enableV3Signing true
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (hasReleaseSigning) {
+                signingConfig signingConfigs.release
+            }
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'
+        }
+    }
+}
+
+gradle.taskGraph.whenReady { taskGraph ->
+    def isReleaseTask = taskGraph.allTasks.any { task ->
+        task.name.toLowerCase().contains("release") &&
+            (task.name.toLowerCase().contains("assemble") || task.name.toLowerCase().contains("bundle"))
+    }
+    if (isReleaseTask && !hasReleaseSigning) {
+        throw new GradleException(
+            "Release signing credentials are not configured. Set NIGHTCORD_KEYSTORE_FILE, NIGHTCORD_KEYSTORE_PASSWORD, NIGHTCORD_KEY_ALIAS, and NIGHTCORD_KEY_PASSWORD (or keystore.properties) before building a Release APK/AAB."
+        )
+    }
+}
+
+repositories {
+    flatDir{
+        dirs '../capacitor-cordova-android-plugins/src/main/libs', 'libs'
+    }
+}
+
+dependencies {
+    implementation fileTree(include: ['*.jar'], dir: 'libs')
+    implementation "androidx.appcompat:appcompat:$androidxAppCompatVersion"
+    implementation "androidx.coordinatorlayout:coordinatorlayout:$androidxCoordinatorLayoutVersion"
+    implementation "androidx.core:core-splashscreen:$coreSplashScreenVersion"
+    implementation project(':capacitor-android')
+    testImplementation "junit:junit:$junitVersion"
+    androidTestImplementation "androidx.test.ext:junit:$androidxJunitVersion"
+    androidTestImplementation "androidx.test.espresso:espresso-core:$androidxEspressoCoreVersion"
+    implementation project(':capacitor-cordova-android-plugins')
+}
+
+apply from: 'capacitor.build.gradle'
+
+try {
+    def servicesJSON = file('google-services.json')
+    if (servicesJSON.text) {
+        apply plugin: 'com.google.gms.google-services'
+    }
+} catch(Exception e) {
+    logger.info("google-services.json not found, google-services plugin not applied. Push Notifications won't work")
+}

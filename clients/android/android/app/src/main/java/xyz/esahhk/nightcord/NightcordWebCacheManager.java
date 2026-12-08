@@ -1,0 +1,722 @@
+package xyz.esahhk.nightcord;
+
+import android.content.Context;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.Uri;
+import android.webkit.WebResourceResponse;
+import java.io.BufferedInputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
+import java.net.URL;
+import java.net.UnknownHostException;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeMap;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
+import java.util.zip.GZIPInputStream;
+import org.json.JSONException;
+import org.json.JSONObject;
+
+public class NightcordWebCacheManager {
+
+    public static final String TRUSTED_HOST = "nightcord.esahhk.xyz";
+    public static final String TRUSTED_ORIGIN = "https://" + TRUSTED_HOST;
+
+    private static final int CONNECT_TIMEOUT_MS = 5000;
+    private static final int READ_TIMEOUT_MS = 15000;
+    private static final int MAX_ASSET_BYTES = 24 * 1024 * 1024;
+    private static final String USER_AGENT = "NightcordClient/2.7.0 (Android)";
+
+    private static final String[] CORE_PATHS = new String[] {
+        "/favicon.svg",
+        "/favicon-32x32.png",
+        "/apple-touch-icon.png",
+        "/k-avatar-512.png",
+        "/assets/avatars/enanan.png",
+        "/assets/avatars/amia.png",
+    };
+
+    private static final Pattern HTML_ATTR_PATTERN = Pattern.compile(
+        "\\b(?:src|href|content)\\s*=\\s*[\"']([^\"']+)[\"']",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern SCRIPT_TAG_PATTERN = Pattern.compile(
+        "<script\\b",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern ASSETS_LITERAL_PATTERN = Pattern.compile(
+        "[\"'`](/assets/[A-Za-z0-9_./-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf|json))[\"'`]"
+    );
+    private static final Pattern REL_CHUNK_PATTERN = Pattern.compile(
+        "[\"'`](\\./[A-Za-z0-9_.-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf))[\"'`]"
+    );
+    private static final Pattern CSS_URL_PATTERN = Pattern.compile(
+        "url\\(\\s*[\"']?([^)\"']+)[\"']?\\s*\\)",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern STATIC_EXT_PATTERN = Pattern.compile(
+        "\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|json|txt)$",
+        Pattern.CASE_INSENSITIVE
+    );
+
+    public enum Status {
+        CHECKING_UPDATE,
+        DOWNLOADING_UPDATE,
+        VERIFYING_RESOURCES,
+        UPDATE_COMPLETE,
+        USING_LOCAL_VERSION,
+        OFFLINE_USING_CACHED,
+        FIRST_BOOT_OFFLINE,
+        UPDATE_FAILED_FALLBACK,
+    }
+
+    public interface StatusCallback {
+        void onStatus(Status status);
+    }
+
+    public static final class SyncResult {
+        public final Status status;
+        public final boolean canEnterApp;
+        public final String versionId;
+
+        SyncResult(Status status, boolean canEnterApp, String versionId) {
+            this.status = status;
+            this.canEnterApp = canEnterApp;
+            this.versionId = versionId;
+        }
+    }
+
+    private final Context appContext;
+    private final File cacheRootDir;
+    private final File stagingDir;
+    private final File versionsDir;
+    private final File currentPointerFile;
+
+    private volatile File activeVersionDir;
+    private volatile String activeVersionId;
+
+    public NightcordWebCacheManager(Context context) {
+        this.appContext = context.getApplicationContext();
+        this.cacheRootDir = new File(this.appContext.getFilesDir(), "webcache");
+        this.stagingDir = new File(this.cacheRootDir, "staging");
+        this.versionsDir = new File(this.cacheRootDir, "versions");
+        this.currentPointerFile = new File(this.cacheRootDir, "current.json");
+    }
+
+    public boolean hasVerifiedLocalVersion() {
+        return activeVersionDir != null && activeVersionId != null;
+    }
+
+    public SyncResult prepareOnLaunch(StatusCallback callback) {
+        ensureDirectories();
+
+        String existingVersionId = readActiveVersionFromDisk();
+        if (existingVersionId != null && verifyVersionDirectory(new File(versionsDir, existingVersionId))) {
+            activeVersionId = existingVersionId;
+            activeVersionDir = new File(versionsDir, existingVersionId);
+        } else {
+            activeVersionId = null;
+            activeVersionDir = null;
+        }
+
+        if (!isNetworkConnected()) {
+            if (activeVersionDir != null) {
+                emit(callback, Status.OFFLINE_USING_CACHED);
+                return new SyncResult(Status.OFFLINE_USING_CACHED, true, activeVersionId);
+            }
+            emit(callback, Status.FIRST_BOOT_OFFLINE);
+            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null);
+        }
+
+        emit(callback, Status.CHECKING_UPDATE);
+
+        File stageSubdir = null;
+        try {
+            byte[] indexBytes = fetchRemoteAsset("/");
+            validateArtifact("/index.html", indexBytes);
+            String html = new String(indexBytes, StandardCharsets.UTF_8);
+            String indexSha = sha256Hex(indexBytes);
+
+            ArrayDeque<String> queue = new ArrayDeque<>(extractAssetsFromHtml(html));
+            Set<String> visited = new HashSet<>();
+            visited.add("/index.html");
+
+            Map<String, byte[]> downloaded = new LinkedHashMap<>();
+            downloaded.put("/index.html", indexBytes);
+
+            emit(callback, Status.DOWNLOADING_UPDATE);
+
+            while (!queue.isEmpty()) {
+                String nextPath = queue.poll();
+                if (nextPath == null || visited.contains(nextPath)) {
+                    continue;
+                }
+                visited.add(nextPath);
+
+                byte[] body = fetchRemoteAsset(nextPath);
+                validateArtifact(nextPath, body);
+                downloaded.put(nextPath, body);
+
+                String lowerPath = nextPath.toLowerCase(Locale.US);
+                if (lowerPath.endsWith(".js") || lowerPath.endsWith(".mjs") || lowerPath.endsWith(".css")) {
+                    String text = new String(body, StandardCharsets.UTF_8);
+                    for (String extra : extractAssetsFromCode(text)) {
+                        if (!visited.contains(extra)) {
+                            queue.add(extra);
+                        }
+                    }
+                }
+            }
+
+            emit(callback, Status.VERIFYING_RESOURCES);
+
+            TreeMap<String, String> sortedHashes = new TreeMap<>();
+            for (Map.Entry<String, byte[]> entry : downloaded.entrySet()) {
+                sortedHashes.put(entry.getKey(), sha256Hex(entry.getValue()));
+            }
+
+            String newVersionId = computeVersionId(indexSha, sortedHashes);
+            if (activeVersionId != null && activeVersionId.equals(newVersionId) && verifyVersionDirectory(activeVersionDir)) {
+                writeCurrentPointer(newVersionId);
+                emit(callback, Status.USING_LOCAL_VERSION);
+                return new SyncResult(Status.USING_LOCAL_VERSION, true, newVersionId);
+            }
+
+            stageSubdir = new File(stagingDir, newVersionId + "-" + System.currentTimeMillis());
+            if (!stageSubdir.mkdirs()) {
+                throw new IOException("Unable to create staging directory");
+            }
+
+            for (Map.Entry<String, byte[]> entry : downloaded.entrySet()) {
+                File target = safeResolveInside(stageSubdir, entry.getKey());
+                if (target == null) {
+                    throw new IOException("Rejected unsafe asset path: " + entry.getKey());
+                }
+                File parent = target.getParentFile();
+                if (parent != null && !parent.exists() && !parent.mkdirs()) {
+                    throw new IOException("Unable to create asset parent directory");
+                }
+                writeBytes(target, entry.getValue());
+            }
+
+            JSONObject filesJson = new JSONObject();
+            for (Map.Entry<String, String> entry : sortedHashes.entrySet()) {
+                filesJson.put(entry.getKey(), entry.getValue());
+            }
+            JSONObject manifest = new JSONObject();
+            manifest.put("versionId", newVersionId);
+            manifest.put("origin", TRUSTED_ORIGIN);
+            manifest.put("createdAt", System.currentTimeMillis());
+            manifest.put("files", filesJson);
+            writeBytes(new File(stageSubdir, "manifest.json"), manifest.toString(2).getBytes(StandardCharsets.UTF_8));
+
+            File finalVersionDir = new File(versionsDir, newVersionId);
+            if (finalVersionDir.exists()) {
+                deleteRecursively(finalVersionDir);
+            }
+            if (!stageSubdir.renameTo(finalVersionDir)) {
+                throw new IOException("Atomic promotion to versions directory failed");
+            }
+            stageSubdir = null;
+
+            if (!verifyVersionDirectory(finalVersionDir)) {
+                deleteRecursively(finalVersionDir);
+                throw new IOException("Newly promoted bundle failed SHA-256 verification");
+            }
+
+            writeCurrentPointer(newVersionId);
+            activeVersionId = newVersionId;
+            activeVersionDir = finalVersionDir;
+
+            pruneOldVersions(newVersionId);
+
+            emit(callback, Status.UPDATE_COMPLETE);
+            return new SyncResult(Status.UPDATE_COMPLETE, true, newVersionId);
+        } catch (Exception e) {
+            if (stageSubdir != null) {
+                deleteRecursively(stageSubdir);
+            }
+            if (activeVersionDir != null) {
+                Status fallbackStatus = isLikelyNetworkException(e)
+                    ? Status.OFFLINE_USING_CACHED
+                    : Status.UPDATE_FAILED_FALLBACK;
+                emit(callback, fallbackStatus);
+                return new SyncResult(fallbackStatus, true, activeVersionId);
+            }
+            emit(callback, Status.FIRST_BOOT_OFFLINE);
+            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null);
+        }
+    }
+
+    public WebResourceResponse resolveCachedResponse(Uri uri, Map<String, String> requestHeaders) {
+        File versionDir = this.activeVersionDir;
+        if (versionDir == null || uri == null) {
+            return null;
+        }
+        String scheme = uri.getScheme();
+        String host = uri.getHost();
+        int port = uri.getPort();
+        if (!"https".equalsIgnoreCase(scheme) || !TRUSTED_HOST.equalsIgnoreCase(host) || (port != -1 && port != 443)) {
+            return null;
+        }
+
+        String rawPath = uri.getPath();
+        if (rawPath == null || rawPath.isEmpty()) {
+            rawPath = "/";
+        }
+        if ("/api".equals(rawPath) || rawPath.startsWith("/api/")) {
+            return null;
+        }
+        String encodedPath = uri.getEncodedPath();
+        if (hasUnsafeSegments(rawPath) || (encodedPath != null && hasUnsafeSegments(encodedPath))) {
+            return null;
+        }
+
+        String lookupPath = "/".equals(rawPath) ? "/index.html" : rawPath;
+        File candidate = safeResolveInside(versionDir, lookupPath);
+        if (candidate == null || !candidate.isFile()) {
+            if (isSpaDocumentRequest(rawPath, requestHeaders)) {
+                candidate = safeResolveInside(versionDir, "/index.html");
+                lookupPath = "/index.html";
+            } else {
+                return null;
+            }
+        }
+
+        if (candidate == null || !candidate.isFile()) {
+            return null;
+        }
+
+        try {
+            InputStream stream = new BufferedInputStream(new FileInputStream(candidate));
+            String mimeType = guessMimeType(lookupPath);
+            String encoding = mimeType.startsWith("text/") || mimeType.contains("javascript") || mimeType.contains("json") || mimeType.contains("svg")
+                ? "utf-8"
+                : null;
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Cache-Control", "no-store");
+            headers.put("X-Nightcord-Cache", "verified-local");
+            return new WebResourceResponse(mimeType, encoding, 200, "OK", headers, stream);
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private void ensureDirectories() {
+        if (!cacheRootDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            cacheRootDir.mkdirs();
+        }
+        if (!stagingDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            stagingDir.mkdirs();
+        }
+        if (!versionsDir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            versionsDir.mkdirs();
+        }
+    }
+
+    private boolean isNetworkConnected() {
+        ConnectivityManager cm = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) {
+            return false;
+        }
+        Network active = cm.getActiveNetwork();
+        if (active == null) {
+            return false;
+        }
+        NetworkCapabilities caps = cm.getNetworkCapabilities(active);
+        return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
+    private byte[] fetchRemoteAsset(String assetPath) throws IOException {
+        URL url = new URL(TRUSTED_ORIGIN + assetPath);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setRequestMethod("GET");
+        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
+        conn.setReadTimeout(READ_TIMEOUT_MS);
+        conn.setInstanceFollowRedirects(false);
+        conn.setUseCaches(false);
+        conn.setRequestProperty("User-Agent", USER_AGENT);
+        conn.setRequestProperty("Cache-Control", "no-cache");
+
+        try {
+            int code = conn.getResponseCode();
+            if (code != HttpURLConnection.HTTP_OK) {
+                throw new IOException("HTTP " + code + " fetching " + assetPath);
+            }
+            InputStream raw = conn.getInputStream();
+            String contentEncoding = conn.getContentEncoding();
+            if ("gzip".equalsIgnoreCase(contentEncoding) && !(raw instanceof GZIPInputStream)) {
+                raw = new GZIPInputStream(raw);
+            }
+            try (InputStream in = new BufferedInputStream(raw); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[16384];
+                int total = 0;
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    total += n;
+                    if (total > MAX_ASSET_BYTES) {
+                        throw new IOException("Asset exceeds size cap: " + assetPath);
+                    }
+                    out.write(buf, 0, n);
+                }
+                return out.toByteArray();
+            }
+        } finally {
+            conn.disconnect();
+        }
+    }
+
+    private static void validateArtifact(String assetPath, byte[] bytes) throws IOException {
+        if (bytes == null || bytes.length == 0) {
+            throw new IOException("Empty asset body for " + assetPath);
+        }
+        if ("/index.html".equals(assetPath) || "/".equals(assetPath)) {
+            String html = new String(bytes, StandardCharsets.UTF_8);
+            if (!html.contains("id=\"root\"") && !html.contains("id='root'")) {
+                throw new IOException("Remote index.html missing #root container");
+            }
+            if (!SCRIPT_TAG_PATTERN.matcher(html).find()) {
+                throw new IOException("Remote index.html missing script entry");
+            }
+        } else {
+            String lower = assetPath.toLowerCase(Locale.US);
+            if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".css")) {
+                int prefixLen = Math.min(bytes.length, 256);
+                String prefix = new String(bytes, 0, prefixLen, StandardCharsets.UTF_8).trim().toLowerCase(Locale.US);
+                if (prefix.startsWith("<!doctype html") || prefix.startsWith("<html")) {
+                    throw new IOException("Unexpected HTML payload for " + assetPath);
+                }
+            }
+        }
+    }
+
+    private static List<String> extractAssetsFromHtml(String html) {
+        Set<String> out = new HashSet<>();
+        Collections.addAll(out, CORE_PATHS);
+        Matcher m = HTML_ATTR_PATTERN.matcher(html);
+        while (m.find()) {
+            String norm = normalizeSameOriginPath(m.group(1));
+            if (norm != null && !"/".equals(norm) && (norm.startsWith("/assets/") || STATIC_EXT_PATTERN.matcher(norm).find())) {
+                out.add(norm);
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    private static List<String> extractAssetsFromCode(String code) {
+        Set<String> out = new HashSet<>();
+        Matcher assetsM = ASSETS_LITERAL_PATTERN.matcher(code);
+        while (assetsM.find()) {
+            String norm = normalizeSameOriginPath(assetsM.group(1));
+            if (norm != null) {
+                out.add(norm);
+            }
+        }
+        Matcher relM = REL_CHUNK_PATTERN.matcher(code);
+        while (relM.find()) {
+            String raw = relM.group(1);
+            String norm = normalizeSameOriginPath(raw.startsWith("./") ? "/assets/" + raw.substring(2) : raw);
+            if (norm != null) {
+                out.add(norm);
+            }
+        }
+        Matcher cssM = CSS_URL_PATTERN.matcher(code);
+        while (cssM.find()) {
+            String norm = normalizeSameOriginPath(cssM.group(1));
+            if (norm != null && STATIC_EXT_PATTERN.matcher(norm).find()) {
+                out.add(norm);
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    private static String normalizeSameOriginPath(String rawRef) {
+        if (rawRef == null) {
+            return null;
+        }
+        String trimmed = rawRef.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("?")) {
+            return null;
+        }
+        if (hasUnsafeSegments(trimmed)) {
+            return null;
+        }
+        String lower = trimmed.toLowerCase(Locale.US);
+        if (
+            lower.startsWith("data:") ||
+            lower.startsWith("blob:") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("mailto:") ||
+            lower.startsWith("http://")
+        ) {
+            return null;
+        }
+
+        Uri uri;
+        if (trimmed.startsWith("//")) {
+            return null;
+        } else if (trimmed.startsWith("/")) {
+            uri = Uri.parse(TRUSTED_ORIGIN + trimmed);
+        } else if (lower.startsWith("https://")) {
+            uri = Uri.parse(trimmed);
+        } else {
+            uri = Uri.parse(TRUSTED_ORIGIN + "/" + trimmed);
+        }
+
+        if (
+            !"https".equalsIgnoreCase(uri.getScheme()) ||
+            !TRUSTED_HOST.equalsIgnoreCase(uri.getHost()) ||
+            (uri.getPort() != -1 && uri.getPort() != 443)
+        ) {
+            return null;
+        }
+        String path = uri.getPath();
+        if (path == null || path.isEmpty()) {
+            path = "/";
+        }
+        if ("/api".equals(path) || path.startsWith("/api/") || hasUnsafeSegments(path)) {
+            return null;
+        }
+        return path;
+    }
+
+    private static boolean hasUnsafeSegments(String value) {
+        String lower = value.toLowerCase(Locale.US);
+        return lower.contains("..") || lower.contains("%2e") || lower.contains("\\") || lower.contains("%5c");
+    }
+
+    private static boolean isSpaDocumentRequest(String rawPath, Map<String, String> headers) {
+        String accept = headers != null ? headers.get("Accept") : null;
+        if (accept == null && headers != null) {
+            accept = headers.get("accept");
+        }
+        if (accept != null && accept.contains("text/html")) {
+            return true;
+        }
+        int lastSlash = rawPath.lastIndexOf('/');
+        String lastSegment = lastSlash >= 0 ? rawPath.substring(lastSlash + 1) : rawPath;
+        return !lastSegment.contains(".");
+    }
+
+    private String readActiveVersionFromDisk() {
+        if (!currentPointerFile.isFile()) {
+            return null;
+        }
+        try {
+            String raw = readTextFile(currentPointerFile);
+            JSONObject json = new JSONObject(raw);
+            String vid = json.optString("activeVersionId", "");
+            if (vid.isEmpty() || hasUnsafeSegments(vid) || vid.contains("/")) {
+                return null;
+            }
+            return vid;
+        } catch (IOException | JSONException e) {
+            return null;
+        }
+    }
+
+    private boolean verifyVersionDirectory(File versionDir) {
+        if (versionDir == null || !versionDir.isDirectory()) {
+            return false;
+        }
+        File manifestFile = new File(versionDir, "manifest.json");
+        if (!manifestFile.isFile()) {
+            return false;
+        }
+        try {
+            JSONObject manifest = new JSONObject(readTextFile(manifestFile));
+            JSONObject files = manifest.optJSONObject("files");
+            if (files == null || !files.has("/index.html")) {
+                return false;
+            }
+            Iterator<String> keys = files.keys();
+            while (keys.hasNext()) {
+                String assetPath = keys.next();
+                String expectedSha = files.optString(assetPath, "");
+                if (expectedSha.isEmpty()) {
+                    return false;
+                }
+                File onDisk = safeResolveInside(versionDir, assetPath);
+                if (onDisk == null || !onDisk.isFile()) {
+                    return false;
+                }
+                String actualSha = sha256File(onDisk);
+                if (!expectedSha.equalsIgnoreCase(actualSha)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (IOException | JSONException | NoSuchAlgorithmException e) {
+            return false;
+        }
+    }
+
+    private void writeCurrentPointer(String versionId) throws IOException, JSONException {
+        JSONObject json = new JSONObject();
+        json.put("activeVersionId", versionId);
+        json.put("updatedAt", System.currentTimeMillis());
+        File tmp = new File(cacheRootDir, "current.json.tmp-" + System.currentTimeMillis());
+        writeBytes(tmp, json.toString(2).getBytes(StandardCharsets.UTF_8));
+        if (!tmp.renameTo(currentPointerFile)) {
+            //noinspection ResultOfMethodCallIgnored
+            tmp.delete();
+            throw new IOException("Failed to atomically commit current.json");
+        }
+    }
+
+    private void pruneOldVersions(String keepVersionId) {
+        File[] children = versionsDir.listFiles();
+        if (children == null) {
+            return;
+        }
+        for (File child : children) {
+            if (!keepVersionId.equals(child.getName())) {
+                deleteRecursively(child);
+            }
+        }
+    }
+
+    private static File safeResolveInside(File rootDir, String requestPath) {
+        if (rootDir == null || requestPath == null || hasUnsafeSegments(requestPath)) {
+            return null;
+        }
+        String rel = requestPath.startsWith("/") ? requestPath.substring(1) : requestPath;
+        if (rel.isEmpty()) {
+            rel = "index.html";
+        }
+        try {
+            String rootCanonical = rootDir.getCanonicalPath();
+            File candidate = new File(rootDir, rel);
+            String candidateCanonical = candidate.getCanonicalPath();
+            if (!candidateCanonical.startsWith(rootCanonical + File.separator)) {
+                return null;
+            }
+            return candidate;
+        } catch (IOException e) {
+            return null;
+        }
+    }
+
+    private static String computeVersionId(String indexSha, TreeMap<String, String> sortedHashes)
+        throws NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        digest.update(("index:" + indexSha + "\n").getBytes(StandardCharsets.UTF_8));
+        for (Map.Entry<String, String> entry : sortedHashes.entrySet()) {
+            digest.update((entry.getKey() + ":" + entry.getValue() + "\n").getBytes(StandardCharsets.UTF_8));
+        }
+        return "v-" + toHex(digest.digest()).substring(0, 16);
+    }
+
+    private static String sha256Hex(byte[] bytes) throws NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        return toHex(digest.digest(bytes));
+    }
+
+    private static String sha256File(File file) throws IOException, NoSuchAlgorithmException {
+        MessageDigest digest = MessageDigest.getInstance("SHA-256");
+        try (InputStream in = new BufferedInputStream(new FileInputStream(file))) {
+            byte[] buf = new byte[16384];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                digest.update(buf, 0, n);
+            }
+        }
+        return toHex(digest.digest());
+    }
+
+    private static String toHex(byte[] bytes) {
+        StringBuilder sb = new StringBuilder(bytes.length * 2);
+        for (byte b : bytes) {
+            sb.append(String.format(Locale.US, "%02x", b));
+        }
+        return sb.toString();
+    }
+
+    private static void writeBytes(File file, byte[] data) throws IOException {
+        try (FileOutputStream out = new FileOutputStream(file)) {
+            out.write(data);
+            out.getFD().sync();
+        }
+    }
+
+    private static String readTextFile(File file) throws IOException {
+        try (FileInputStream in = new FileInputStream(file); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                out.write(buf, 0, n);
+            }
+            return new String(out.toByteArray(), StandardCharsets.UTF_8);
+        }
+    }
+
+    private static void deleteRecursively(File target) {
+        if (target == null || !target.exists()) {
+            return;
+        }
+        if (target.isDirectory()) {
+            File[] children = target.listFiles();
+            if (children != null) {
+                for (File child : children) {
+                    deleteRecursively(child);
+                }
+            }
+        }
+        //noinspection ResultOfMethodCallIgnored
+        target.delete();
+    }
+
+    private static boolean isLikelyNetworkException(Exception e) {
+        return (
+            e instanceof UnknownHostException ||
+            e instanceof SocketTimeoutException ||
+            e instanceof javax.net.ssl.SSLException
+        );
+    }
+
+    private static void emit(StatusCallback callback, Status status) {
+        if (callback != null) {
+            callback.onStatus(status);
+        }
+    }
+
+    private static String guessMimeType(String assetPath) {
+        String lower = assetPath.toLowerCase(Locale.US);
+        if (lower.endsWith(".html")) return "text/html";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
+        if (lower.endsWith(".css")) return "text/css";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".ico")) return "image/x-icon";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".woff2")) return "font/woff2";
+        if (lower.endsWith(".woff")) return "font/woff";
+        return "application/octet-stream";
+    }
+}
