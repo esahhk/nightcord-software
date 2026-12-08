@@ -38,12 +38,14 @@ fn is_external_browser_url(url: &Url) -> bool {
         && !is_local_bootstrap_url(url)
 }
 
-fn push_boot_status(window: &WebviewWindow, status: cache::SyncStatus) {
+fn push_boot_progress(window: &WebviewWindow, progress: cache::SyncProgress) {
     if let Ok(cur) = window.url() {
         if is_local_bootstrap_url(&cur) {
-            if let Ok(json_status) = serde_json::to_string(&status) {
+            if let (Ok(json_status), Ok(json_progress)) =
+                (serde_json::to_string(&progress.status), serde_json::to_string(&progress))
+            {
                 let _ = window.eval(&format!(
-                    "window.__ncSetBootStatus && window.__ncSetBootStatus({json_status});"
+                    "window.__ncSetBootStatus && window.__ncSetBootStatus({json_status}, {json_progress});"
                 ));
             }
         }
@@ -63,18 +65,25 @@ fn spawn_cache_sync(
         return;
     }
 
-    push_boot_status(&window, cache::SyncStatus::Checking);
+    push_boot_progress(
+        &window,
+        cache::SyncProgress {
+            status: cache::SyncStatus::Checking,
+            completed: 0,
+            total: 0,
+            percent: -1,
+        },
+    );
 
     std::thread::spawn(move || {
-        let outcome = cache::prepare_on_launch(&cache_root, |status| {
-            push_boot_status(&window, status);
+        let outcome = cache::prepare_on_launch_with_progress(&cache_root, |progress| {
+            push_boot_progress(&window, progress);
         });
 
         if let Some(active) = outcome.active {
             if let Ok(mut guard) = shared_active.write() {
                 *guard = Some(active);
             }
-            push_boot_status(&window, outcome.status);
             let pause_ms = if outcome.status == cache::SyncStatus::UsingLocal {
                 150
             } else {
@@ -84,8 +93,6 @@ fn spawn_cache_sync(
             if let Ok(target) = Url::parse(&format!("{}/", cache::TRUSTED_ORIGIN)) {
                 let _ = window.navigate(target);
             }
-        } else {
-            push_boot_status(&window, cache::SyncStatus::FirstBootOffline);
         }
 
         sync_in_flight.store(false, Ordering::SeqCst);

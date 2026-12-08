@@ -35,6 +35,15 @@ pub enum SyncStatus {
     UpdateFailed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncProgress {
+    pub status: SyncStatus,
+    pub completed: usize,
+    pub total: usize,
+    pub percent: i32,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveBundle {
     pub version_id: String,
@@ -75,9 +84,24 @@ impl std::fmt::Display for FetchError {
     }
 }
 
+fn compute_download_percent(done: usize, total: usize) -> i32 {
+    if total == 0 {
+        return 5;
+    }
+    let pct = ((done as f64 * 84.0) / (total as f64)).round() as i32;
+    pct.clamp(5, 84)
+}
+
 pub fn prepare_on_launch<F>(cache_root: &Path, mut on_status: F) -> SyncOutcome
 where
     F: FnMut(SyncStatus),
+{
+    prepare_on_launch_with_progress(cache_root, |progress| on_status(progress.status))
+}
+
+pub fn prepare_on_launch_with_progress<F>(cache_root: &Path, mut on_progress: F) -> SyncOutcome
+where
+    F: FnMut(SyncProgress),
 {
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
@@ -85,7 +109,7 @@ where
         .redirects(0)
         .build();
 
-    prepare_with_fetcher(cache_root, &mut on_status, |asset_path| {
+    prepare_with_progress_fetcher(cache_root, &mut on_progress, |asset_path| {
         let full_url = format!("{TRUSTED_ORIGIN}{asset_path}");
         let response = agent
             .get(&full_url)
@@ -122,10 +146,23 @@ where
 pub fn prepare_with_fetcher<F, Fetch>(
     cache_root: &Path,
     on_status: &mut F,
-    mut fetcher: Fetch,
+    fetcher: Fetch,
 ) -> SyncOutcome
 where
     F: FnMut(SyncStatus),
+    Fetch: FnMut(&str) -> Result<Vec<u8>, FetchError>,
+{
+    let mut progress_cb = |progress: SyncProgress| on_status(progress.status);
+    prepare_with_progress_fetcher(cache_root, &mut progress_cb, fetcher)
+}
+
+pub fn prepare_with_progress_fetcher<F, Fetch>(
+    cache_root: &Path,
+    on_progress: &mut F,
+    mut fetcher: Fetch,
+) -> SyncOutcome
+where
+    F: FnMut(SyncProgress),
     Fetch: FnMut(&str) -> Result<Vec<u8>, FetchError>,
 {
     let staging_dir = cache_root.join("staging");
@@ -137,7 +174,12 @@ where
 
     let existing_active = read_verified_active(&versions_dir, &current_file);
 
-    on_status(SyncStatus::Checking);
+    on_progress(SyncProgress {
+        status: SyncStatus::Checking,
+        completed: 0,
+        total: 0,
+        percent: -1,
+    });
 
     let mut stage_subdir: Option<PathBuf> = None;
     let attempt: Result<SyncOutcome, (String, bool)> = (|| {
@@ -147,14 +189,23 @@ where
         let html_text = String::from_utf8_lossy(&index_bytes);
         let index_sha = sha256_hex(&index_bytes);
 
-        let mut queue: VecDeque<String> = extract_assets_from_html(&html_text).into();
+        let initial_assets = extract_assets_from_html(&html_text);
+        let mut queue: VecDeque<String> = initial_assets.iter().cloned().collect();
         let mut visited: HashSet<String> = HashSet::new();
         visited.insert("/index.html".to_string());
+
+        let mut known_assets: HashSet<String> = initial_assets.into_iter().collect();
+        known_assets.insert("/index.html".to_string());
 
         let mut downloaded: HashMap<String, Vec<u8>> = HashMap::new();
         downloaded.insert("/index.html".to_string(), index_bytes);
 
-        on_status(SyncStatus::Downloading);
+        on_progress(SyncProgress {
+            status: SyncStatus::Downloading,
+            completed: downloaded.len(),
+            total: known_assets.len(),
+            percent: compute_download_percent(downloaded.len(), known_assets.len()),
+        });
 
         while let Some(next_path) = queue.pop_front() {
             if !visited.insert(next_path.clone()) {
@@ -167,26 +218,52 @@ where
             if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".css") {
                 let text = String::from_utf8_lossy(&body);
                 for extra in extract_assets_from_code(&text) {
+                    known_assets.insert(extra.clone());
                     if !visited.contains(&extra) {
                         queue.push_back(extra);
                     }
                 }
             }
             downloaded.insert(next_path, body);
+            on_progress(SyncProgress {
+                status: SyncStatus::Downloading,
+                completed: downloaded.len(),
+                total: known_assets.len(),
+                percent: compute_download_percent(downloaded.len(), known_assets.len()),
+            });
         }
 
-        on_status(SyncStatus::Verifying);
+        let total_assets = downloaded.len();
+        on_progress(SyncProgress {
+            status: SyncStatus::Verifying,
+            completed: 0,
+            total: total_assets,
+            percent: 85,
+        });
 
         let mut file_hashes = BTreeMap::new();
-        for (asset_path, bytes) in &downloaded {
+        for (idx, (asset_path, bytes)) in downloaded.iter().enumerate() {
             file_hashes.insert(asset_path.clone(), sha256_hex(bytes));
+            let done = idx + 1;
+            let pct = 85 + ((done as f64 * 5.0) / (total_assets.max(1) as f64)).round() as i32;
+            on_progress(SyncProgress {
+                status: SyncStatus::Verifying,
+                completed: done,
+                total: total_assets,
+                percent: pct.clamp(85, 90),
+            });
         }
 
         let new_version_id = compute_version_id(&index_sha, &file_hashes);
         if let Some(ref cur) = existing_active {
             if cur.version_id == new_version_id && verify_version_dir(&cur.version_dir) {
                 let _ = write_current_pointer(&current_file, &new_version_id);
-                on_status(SyncStatus::UsingLocal);
+                on_progress(SyncProgress {
+                    status: SyncStatus::UsingLocal,
+                    completed: total_assets,
+                    total: total_assets,
+                    percent: 100,
+                });
                 return Ok(SyncOutcome {
                     status: SyncStatus::UsingLocal,
                     active: Some(cur.clone()),
@@ -198,13 +275,21 @@ where
         fs::create_dir_all(&stage_path).map_err(|e| (format!("Create stage dir failed: {e}"), false))?;
         stage_subdir = Some(stage_path.clone());
 
-        for (asset_path, bytes) in &downloaded {
+        for (idx, (asset_path, bytes)) in downloaded.iter().enumerate() {
             let dest = safe_resolve_inside(&stage_path, asset_path)
                 .ok_or_else(|| (format!("Unsafe asset path rejected: {asset_path}"), false))?;
             if let Some(parent) = dest.parent() {
                 fs::create_dir_all(parent).map_err(|e| (format!("Create parent failed: {e}"), false))?;
             }
             fs::write(&dest, bytes).map_err(|e| (format!("Write staged file failed: {e}"), false))?;
+            let done = idx + 1;
+            let pct = 90 + ((done as f64 * 5.0) / (total_assets.max(1) as f64)).round() as i32;
+            on_progress(SyncProgress {
+                status: SyncStatus::Verifying,
+                completed: done,
+                total: total_assets,
+                percent: pct.clamp(90, 95),
+            });
         }
 
         let manifest = BundleManifest {
@@ -226,6 +311,13 @@ where
             .map_err(|e| (format!("Promote staged version failed: {e}"), false))?;
         stage_subdir = None;
 
+        on_progress(SyncProgress {
+            status: SyncStatus::Verifying,
+            completed: total_assets,
+            total: total_assets,
+            percent: 97,
+        });
+
         if !verify_version_dir(&final_version_dir) {
             let _ = fs::remove_dir_all(&final_version_dir);
             return Err(("Promoted bundle failed SHA-256 verification".to_string(), false));
@@ -236,7 +328,12 @@ where
 
         prune_old_versions(&versions_dir, &new_version_id);
 
-        on_status(SyncStatus::Updated);
+        on_progress(SyncProgress {
+            status: SyncStatus::Updated,
+            completed: total_assets,
+            total: total_assets,
+            percent: 100,
+        });
         Ok(SyncOutcome {
             status: SyncStatus::Updated,
             active: Some(ActiveBundle {
@@ -258,13 +355,23 @@ where
                 } else {
                     SyncStatus::UpdateFailed
                 };
-                on_status(status);
+                on_progress(SyncProgress {
+                    status,
+                    completed: 1,
+                    total: 1,
+                    percent: 100,
+                });
                 SyncOutcome {
                     status,
                     active: Some(cur),
                 }
             } else {
-                on_status(SyncStatus::FirstBootOffline);
+                on_progress(SyncProgress {
+                    status: SyncStatus::FirstBootOffline,
+                    completed: 0,
+                    total: 0,
+                    percent: -1,
+                });
                 SyncOutcome {
                     status: SyncStatus::FirstBootOffline,
                     active: None,

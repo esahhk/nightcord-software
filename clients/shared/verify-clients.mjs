@@ -69,9 +69,23 @@ const mainActivity = fs.readFileSync(
 assert(mainActivity.includes('shouldInterceptRequest'), 'MainActivity must intercept same-origin requests for offline cache');
 assert(mainActivity.includes('NightcordWebCacheManager'), 'MainActivity must wire NightcordWebCacheManager');
 assert(mainActivity.includes('WebView.setWebContentsDebuggingEnabled(false)'), 'WebView remote debugging must stay disabled');
+assert(mainActivity.includes('ACTION_CREATE_DOCUMENT'), 'MainActivity must use Storage Access Framework ACTION_CREATE_DOCUMENT for file exports');
+assert(mainActivity.includes('injectAndroidInputCompatShim'), 'MainActivity must inject Android soft keyboard/IME input compat shim');
+assert(mainActivity.includes('R.drawable.nightcord_boot_icon'), 'MainActivity boot overlay must render unified rounded Nightcord vector icon');
+assert(mainActivity.includes('ProgressInfo'), 'MainActivity must bind real cache sync ProgressInfo to boot UI');
+
+const capSynced = JSON.parse(
+  fs.readFileSync(path.join(ROOT, 'clients/android/android/app/src/main/assets/capacitor.config.json'), 'utf8'),
+);
+assert(capSynced.android?.captureInput === false, 'Synced Android capacitor.config.json must keep captureInput=false for full IME support');
+assert(
+  fs.existsSync(path.join(ROOT, 'clients/android/android/app/src/main/res/drawable/nightcord_boot_icon.xml')),
+  'Missing unified rounded boot icon VectorDrawable',
+);
 
 const rustLib = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/src/lib.rs'), 'utf8');
 assert(rustLib.includes('AddWebResourceRequestedFilter'), 'Windows client must register WebView2 WebResourceRequested filter');
 assert(rustLib.includes('cache::'), 'Windows client must wire cache module');
+assert(rustLib.includes('prepare_on_launch_with_progress'), 'Windows client must emit real SyncProgress');
 
 console.log('verify-clients: all static structure and security invariants passed.');

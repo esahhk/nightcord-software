@@ -145,10 +145,18 @@ const LANDING_HTML = `<!doctype html>
       </section>
     </main>
     <script>
+      var SAMPLE_PROGRESS = {
+        checking: { completed: 0, total: 0, percent: -1 },
+        downloading: { completed: 5, total: 14, percent: 36 },
+        verifying: { completed: 12, total: 14, percent: 94 },
+        offline_cached: { completed: 14, total: 14, percent: 100 },
+        update_failed: { completed: 14, total: 14, percent: 100 },
+        first_boot_offline: { completed: 0, total: 0, percent: -1 }
+      };
       function setPreviewState(state) {
         var frame = document.getElementById('boot-frame');
         if (frame && frame.contentWindow && typeof frame.contentWindow.__ncSetBootStatus === 'function') {
-          frame.contentWindow.__ncSetBootStatus(state);
+          frame.contentWindow.__ncSetBootStatus(state, SAMPLE_PROGRESS[state]);
         }
       }
     </script>

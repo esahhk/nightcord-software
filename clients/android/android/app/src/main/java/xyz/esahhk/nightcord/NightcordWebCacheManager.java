@@ -91,8 +91,22 @@ public class NightcordWebCacheManager {
         UPDATE_FAILED_FALLBACK,
     }
 
+    public static final class ProgressInfo {
+        public final Status status;
+        public final int completed;
+        public final int total;
+        public final int percent;
+
+        public ProgressInfo(Status status, int completed, int total, int percent) {
+            this.status = status;
+            this.completed = completed;
+            this.total = total;
+            this.percent = percent;
+        }
+    }
+
     public interface StatusCallback {
-        void onStatus(Status status);
+        void onProgress(ProgressInfo progress);
     }
 
     public static final class SyncResult {
@@ -142,14 +156,14 @@ public class NightcordWebCacheManager {
 
         if (!isNetworkConnected()) {
             if (activeVersionDir != null) {
-                emit(callback, Status.OFFLINE_USING_CACHED);
+                emit(callback, Status.OFFLINE_USING_CACHED, 1, 1, 100);
                 return new SyncResult(Status.OFFLINE_USING_CACHED, true, activeVersionId);
             }
-            emit(callback, Status.FIRST_BOOT_OFFLINE);
+            emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
             return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null);
         }
 
-        emit(callback, Status.CHECKING_UPDATE);
+        emit(callback, Status.CHECKING_UPDATE, 0, 0, -1);
 
         File stageSubdir = null;
         try {
@@ -158,14 +172,23 @@ public class NightcordWebCacheManager {
             String html = new String(indexBytes, StandardCharsets.UTF_8);
             String indexSha = sha256Hex(indexBytes);
 
-            ArrayDeque<String> queue = new ArrayDeque<>(extractAssetsFromHtml(html));
+            List<String> initialAssets = extractAssetsFromHtml(html);
+            ArrayDeque<String> queue = new ArrayDeque<>(initialAssets);
             Set<String> visited = new HashSet<>();
             visited.add("/index.html");
+            Set<String> knownAssets = new HashSet<>(initialAssets);
+            knownAssets.add("/index.html");
 
             Map<String, byte[]> downloaded = new LinkedHashMap<>();
             downloaded.put("/index.html", indexBytes);
 
-            emit(callback, Status.DOWNLOADING_UPDATE);
+            emit(
+                callback,
+                Status.DOWNLOADING_UPDATE,
+                downloaded.size(),
+                knownAssets.size(),
+                computeDownloadPercent(downloaded.size(), knownAssets.size())
+            );
 
             while (!queue.isEmpty()) {
                 String nextPath = queue.poll();
@@ -182,24 +205,43 @@ public class NightcordWebCacheManager {
                 if (lowerPath.endsWith(".js") || lowerPath.endsWith(".mjs") || lowerPath.endsWith(".css")) {
                     String text = new String(body, StandardCharsets.UTF_8);
                     for (String extra : extractAssetsFromCode(text)) {
+                        knownAssets.add(extra);
                         if (!visited.contains(extra)) {
                             queue.add(extra);
                         }
                     }
                 }
+
+                emit(
+                    callback,
+                    Status.DOWNLOADING_UPDATE,
+                    downloaded.size(),
+                    knownAssets.size(),
+                    computeDownloadPercent(downloaded.size(), knownAssets.size())
+                );
             }
 
-            emit(callback, Status.VERIFYING_RESOURCES);
+            int totalAssets = downloaded.size();
+            emit(callback, Status.VERIFYING_RESOURCES, 0, totalAssets, 85);
 
             TreeMap<String, String> sortedHashes = new TreeMap<>();
+            int hashedCount = 0;
             for (Map.Entry<String, byte[]> entry : downloaded.entrySet()) {
                 sortedHashes.put(entry.getKey(), sha256Hex(entry.getValue()));
+                hashedCount++;
+                emit(
+                    callback,
+                    Status.VERIFYING_RESOURCES,
+                    hashedCount,
+                    totalAssets,
+                    85 + Math.round((hashedCount * 5f) / Math.max(1, totalAssets))
+                );
             }
 
             String newVersionId = computeVersionId(indexSha, sortedHashes);
             if (activeVersionId != null && activeVersionId.equals(newVersionId) && verifyVersionDirectory(activeVersionDir)) {
                 writeCurrentPointer(newVersionId);
-                emit(callback, Status.USING_LOCAL_VERSION);
+                emit(callback, Status.USING_LOCAL_VERSION, totalAssets, totalAssets, 100);
                 return new SyncResult(Status.USING_LOCAL_VERSION, true, newVersionId);
             }
 
@@ -208,6 +250,7 @@ public class NightcordWebCacheManager {
                 throw new IOException("Unable to create staging directory");
             }
 
+            int stagedCount = 0;
             for (Map.Entry<String, byte[]> entry : downloaded.entrySet()) {
                 File target = safeResolveInside(stageSubdir, entry.getKey());
                 if (target == null) {
@@ -218,6 +261,14 @@ public class NightcordWebCacheManager {
                     throw new IOException("Unable to create asset parent directory");
                 }
                 writeBytes(target, entry.getValue());
+                stagedCount++;
+                emit(
+                    callback,
+                    Status.VERIFYING_RESOURCES,
+                    stagedCount,
+                    totalAssets,
+                    90 + Math.round((stagedCount * 5f) / Math.max(1, totalAssets))
+                );
             }
 
             JSONObject filesJson = new JSONObject();
@@ -240,6 +291,7 @@ public class NightcordWebCacheManager {
             }
             stageSubdir = null;
 
+            emit(callback, Status.VERIFYING_RESOURCES, totalAssets, totalAssets, 97);
             if (!verifyVersionDirectory(finalVersionDir)) {
                 deleteRecursively(finalVersionDir);
                 throw new IOException("Newly promoted bundle failed SHA-256 verification");
@@ -251,7 +303,7 @@ public class NightcordWebCacheManager {
 
             pruneOldVersions(newVersionId);
 
-            emit(callback, Status.UPDATE_COMPLETE);
+            emit(callback, Status.UPDATE_COMPLETE, totalAssets, totalAssets, 100);
             return new SyncResult(Status.UPDATE_COMPLETE, true, newVersionId);
         } catch (Exception e) {
             if (stageSubdir != null) {
@@ -261,10 +313,10 @@ public class NightcordWebCacheManager {
                 Status fallbackStatus = isLikelyNetworkException(e)
                     ? Status.OFFLINE_USING_CACHED
                     : Status.UPDATE_FAILED_FALLBACK;
-                emit(callback, fallbackStatus);
+                emit(callback, fallbackStatus, 1, 1, 100);
                 return new SyncResult(fallbackStatus, true, activeVersionId);
             }
-            emit(callback, Status.FIRST_BOOT_OFFLINE);
+            emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
             return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null);
         }
     }
@@ -698,9 +750,17 @@ public class NightcordWebCacheManager {
         );
     }
 
-    private static void emit(StatusCallback callback, Status status) {
+    private static int computeDownloadPercent(int downloadedCount, int totalKnown) {
+        if (totalKnown <= 0) {
+            return 5;
+        }
+        int pct = Math.round((downloadedCount * 84f) / totalKnown);
+        return Math.max(5, Math.min(84, pct));
+    }
+
+    private static void emit(StatusCallback callback, Status status, int completed, int total, int percent) {
         if (callback != null) {
-            callback.onStatus(status);
+            callback.onProgress(new ProgressInfo(status, completed, total, percent));
         }
     }
 
