@@ -26,7 +26,7 @@ for (const rel of forbiddenPaths) {
   assert(!fs.existsSync(path.join(ROOT, rel)), `Forbidden web artifact still exists: ${rel}`);
 }
 
-// 2. Ensure required dual-platform client project files exist.
+// 2. Ensure required multi-platform client project files exist (Android, iOS, Windows, Linux).
 const requiredPaths = [
   'clients/android/package.json',
   'clients/android/capacitor.config.ts',
@@ -35,6 +35,18 @@ const requiredPaths = [
   'clients/android/android/app/src/main/AndroidManifest.xml',
   'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/MainActivity.java',
   'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordWebCacheManager.java',
+  'clients/ios/package.json',
+  'clients/ios/capacitor.config.ts',
+  'clients/ios/tsconfig.json',
+  'clients/ios/www/index.html',
+  'clients/ios/ios/App/App.xcodeproj/project.pbxproj',
+  'clients/ios/ios/App/App/Info.plist',
+  'clients/ios/ios/App/App/SceneDelegate.swift',
+  'clients/ios/ios/App/App/MainViewController.swift',
+  'clients/ios/ios/App/App/NightcordWebCacheManager.swift',
+  'clients/ios/ios/App/App/Base.lproj/Main.storyboard',
+  'clients/ios/ios/App/App/Base.lproj/LaunchScreen.storyboard',
+  'clients/ios/ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png',
   'clients/desktop/package.json',
   'clients/desktop/dist/index.html',
   'clients/desktop/src-tauri/Cargo.toml',
@@ -42,6 +54,8 @@ const requiredPaths = [
   'clients/desktop/src-tauri/capabilities/default.json',
   'clients/desktop/src-tauri/src/lib.rs',
   'clients/desktop/src-tauri/src/cache.rs',
+  'clients/shared/offline-bundle-core.mjs',
+  'clients/shared/offline-bundle-core.test.mjs',
   'clients/shared/dev-preview.mjs',
   '.github/workflows/release-clients.yml',
 ];
@@ -49,7 +63,15 @@ for (const rel of requiredPaths) {
   assert(fs.existsSync(path.join(ROOT, rel)), `Missing required client file: ${rel}`);
 }
 
-// 3. Validate JSON configs & manifest security baseline.
+const EXPECTED_VERSION_URL = 'https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json';
+
+// 3. Validate shared offline bundle core + desktop config & security invariants.
+const sharedCore = fs.readFileSync(path.join(ROOT, 'clients/shared/offline-bundle-core.mjs'), 'utf8');
+assert(sharedCore.includes(EXPECTED_VERSION_URL), 'Shared offline core must point to GitHub version.json');
+
+const cargoToml = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/Cargo.toml'), 'utf8');
+assert(/tauri\s*=\s*\{[^}]*version\s*=\s*"2\.1[2-9]/.test(cargoToml), 'Cargo.toml must pin tauri >= 2.12 for on_permission_request');
+
 const tauriConf = JSON.parse(fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/tauri.conf.json'), 'utf8'));
 assert(tauriConf.productName === 'Nightcord', 'Tauri productName must be Nightcord');
 assert(tauriConf.identifier === 'xyz.esahhk.nightcord', 'Tauri identifier mismatch');
@@ -58,9 +80,44 @@ assert(tauriConf.app?.withGlobalTauri === false, 'withGlobalTauri must be false'
 const capFile = JSON.parse(fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/capabilities/default.json'), 'utf8'));
 assert(Array.isArray(capFile.permissions) && capFile.permissions.length === 0, 'Tauri capabilities must stay minimal empty permissions');
 
+const rustCache = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/src/cache.rs'), 'utf8');
+assert(rustCache.includes(EXPECTED_VERSION_URL), 'Desktop cache.rs must check GitHub version.json first');
+assert(rustCache.includes('UsingLocal'), 'Desktop cache.rs must support zero-download UsingLocal state');
+
+const rustLib = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/src/lib.rs'), 'utf8');
+assert(rustLib.includes('AddWebResourceRequestedFilter'), 'Windows client must register WebView2 WebResourceRequested filter');
+assert(rustLib.includes('mod linux_loopback'), 'Desktop client must implement Linux loopback cache & API proxy server');
+assert(rustLib.includes('on_permission_request'), 'Desktop client must restrict microphone permissions cleanly');
+assert(rustLib.includes('prepare_on_launch_with_progress'), 'Desktop client must emit real SyncProgress');
+assert(rustLib.includes('download_dir()'), 'Desktop client must normalize relative download destinations into downloads directory');
+
+// 4. Validate Android client invariants.
 const manifestXml = fs.readFileSync(path.join(ROOT, 'clients/android/android/app/src/main/AndroidManifest.xml'), 'utf8');
 assert(manifestXml.includes('android:allowBackup="false"'), 'AndroidManifest must disable allowBackup');
 assert(manifestXml.includes('android:usesCleartextTraffic="false"'), 'AndroidManifest must disable cleartext traffic');
+
+const androidStyles = fs.readFileSync(
+  path.join(ROOT, 'clients/android/android/app/src/main/res/values/styles.xml'),
+  'utf8',
+);
+assert(androidStyles.includes('NightcordPlatformAlertDialog'), 'Android styles.xml must define dark AlertDialog theme for select popups');
+assert(!androidStyles.includes('Theme.AppCompat.DayNight'), 'Android styles.xml must not use DayNight theme that breaks dark AlertDialogs');
+const appThemeBlock = androidStyles.match(/<style name="AppTheme"[\s\S]*?<\/style>/)?.[0] || '';
+const noActionBarBlock = androidStyles.match(/<style name="AppTheme\.NoActionBar"[\s\S]*?<\/style>/)?.[0] || '';
+assert(
+  appThemeBlock.includes('NightcordPlatformAlertDialog') &&
+    noActionBarBlock.includes('NightcordPlatformAlertDialog') &&
+    !appThemeBlock.includes('android:windowBackground') &&
+    !noActionBarBlock.includes('android:windowBackground'),
+  'Android AppTheme and AppTheme.NoActionBar must set dark alertDialogTheme without flat windowBackground',
+);
+
+const androidCache = fs.readFileSync(
+  path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordWebCacheManager.java'),
+  'utf8',
+);
+assert(androidCache.includes(EXPECTED_VERSION_URL), 'Android NightcordWebCacheManager must check GitHub version.json first');
+assert(androidCache.includes('USING_LOCAL_VERSION'), 'Android cache manager must skip downloads when version matches');
 
 const mainActivity = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/MainActivity.java'),
@@ -69,23 +126,54 @@ const mainActivity = fs.readFileSync(
 assert(mainActivity.includes('shouldInterceptRequest'), 'MainActivity must intercept same-origin requests for offline cache');
 assert(mainActivity.includes('NightcordWebCacheManager'), 'MainActivity must wire NightcordWebCacheManager');
 assert(mainActivity.includes('WebView.setWebContentsDebuggingEnabled(false)'), 'WebView remote debugging must stay disabled');
-assert(mainActivity.includes('ACTION_CREATE_DOCUMENT'), 'MainActivity must use Storage Access Framework ACTION_CREATE_DOCUMENT for file exports');
+assert(mainActivity.includes('ACTION_CREATE_DOCUMENT'), 'MainActivity must use Storage Access Framework ACTION_CREATE_DOCUMENT for non-media exports');
+assert(mainActivity.includes('saveMediaToGalleryOrFallback'), 'MainActivity must save exported images/MP4 directly to Gallery via MediaStore');
+assert(mainActivity.includes('onShowFileChooser'), 'MainActivity must override onShowFileChooser for Photo Picker/Gallery routing');
+assert(mainActivity.includes('ACTION_PICK_IMAGES'), 'MainActivity must use Android Photo Picker for image/video selection');
+assert(mainActivity.includes('setSupportZoom(false)'), 'MainActivity must lock WebView zoom and textZoom for fixed viewport layout stability');
 assert(mainActivity.includes('injectAndroidInputCompatShim'), 'MainActivity must inject Android soft keyboard/IME input compat shim');
+assert(mainActivity.includes('waitForWebUiPaintedAndHide'), 'MainActivity must keep boot overlay until web root renders');
 assert(mainActivity.includes('R.drawable.nightcord_boot_icon'), 'MainActivity boot overlay must render unified rounded Nightcord vector icon');
 assert(mainActivity.includes('ProgressInfo'), 'MainActivity must bind real cache sync ProgressInfo to boot UI');
 
-const capSynced = JSON.parse(
+const capSyncedAndroid = JSON.parse(
   fs.readFileSync(path.join(ROOT, 'clients/android/android/app/src/main/assets/capacitor.config.json'), 'utf8'),
 );
-assert(capSynced.android?.captureInput === false, 'Synced Android capacitor.config.json must keep captureInput=false for full IME support');
+assert(capSyncedAndroid.android?.captureInput === false, 'Synced Android capacitor.config.json must keep captureInput=false for full IME support');
+assert(capSyncedAndroid.plugins?.SplashScreen?.launchShowDuration === 0, 'Android SplashScreen launchShowDuration must be 0 so native progress overlay shows immediately');
 assert(
   fs.existsSync(path.join(ROOT, 'clients/android/android/app/src/main/res/drawable/nightcord_boot_icon.xml')),
   'Missing unified rounded boot icon VectorDrawable',
 );
 
-const rustLib = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/src/lib.rs'), 'utf8');
-assert(rustLib.includes('AddWebResourceRequestedFilter'), 'Windows client must register WebView2 WebResourceRequested filter');
-assert(rustLib.includes('cache::'), 'Windows client must wire cache module');
-assert(rustLib.includes('prepare_on_launch_with_progress'), 'Windows client must emit real SyncProgress');
+// 5. Validate iOS client invariants.
+const iosPlist = fs.readFileSync(path.join(ROOT, 'clients/ios/ios/App/App/Info.plist'), 'utf8');
+assert(iosPlist.includes('NSMicrophoneUsageDescription'), 'iOS Info.plist must declare NSMicrophoneUsageDescription');
+assert(iosPlist.includes('NSAllowsLocalNetworking'), 'iOS Info.plist must allow local loopback networking for verified cache server');
+assert(!iosPlist.includes('<key>NSAllowsArbitraryLoads</key>\n\t\t<true/>'), 'iOS Info.plist must not enable NSAllowsArbitraryLoads');
 
-console.log('verify-clients: all static structure and security invariants passed.');
+const iosCacheSwift = fs.readFileSync(path.join(ROOT, 'clients/ios/ios/App/App/NightcordWebCacheManager.swift'), 'utf8');
+assert(iosCacheSwift.includes(EXPECTED_VERSION_URL), 'iOS NightcordWebCacheManager.swift must check GitHub version.json first');
+assert(iosCacheSwift.includes('usingLocalVersion'), 'iOS cache manager must support zero-download version match skip');
+assert(iosCacheSwift.includes('SHA256.hash'), 'iOS cache manager must verify SHA-256 checksums');
+
+const iosMainVC = fs.readFileSync(path.join(ROOT, 'clients/ios/ios/App/App/MainViewController.swift'), 'utf8');
+assert(iosMainVC.includes('installBootOverlay'), 'iOS MainViewController must render native boot overlay + progress bar');
+assert(iosMainVC.includes('waitForWebUiPaintedAndHide'), 'iOS MainViewController must wait for web #root paint to eliminate blank screen');
+assert(iosMainVC.includes('requestMediaCapturePermissionFor'), 'iOS MainViewController must gate microphone permission to trusted origins');
+assert(iosMainVC.includes('UIDocumentPickerViewController'), 'iOS MainViewController must wire UIDocumentPickerViewController for exports');
+
+const iosPbxproj = fs.readFileSync(path.join(ROOT, 'clients/ios/ios/App/App.xcodeproj/project.pbxproj'), 'utf8');
+assert(iosPbxproj.includes('MainViewController.swift in Sources'), 'Xcode project must compile MainViewController.swift');
+assert(iosPbxproj.includes('NightcordWebCacheManager.swift in Sources'), 'Xcode project must compile NightcordWebCacheManager.swift');
+
+const iosScene = fs.readFileSync(path.join(ROOT, 'clients/ios/ios/App/App/SceneDelegate.swift'), 'utf8');
+assert(iosScene.includes('MainViewController()'), 'iOS SceneDelegate must instantiate MainViewController');
+
+// 6. Validate CI release workflow covers all 4 platforms.
+const releaseWorkflow = fs.readFileSync(path.join(ROOT, '.github/workflows/release-clients.yml'), 'utf8');
+for (const marker of ['build-android:', 'build-windows:', 'build-linux:', 'build-ios:', '*.apk', '*.aab', '*.exe', '*.msi', '*.tar.gz', '*.ipa']) {
+  assert(releaseWorkflow.includes(marker), `Release workflow missing expected target marker: ${marker}`);
+}
+
+console.log('verify-clients: all multi-platform client checks and security invariants passed.');

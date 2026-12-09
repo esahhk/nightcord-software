@@ -1,39 +1,34 @@
-# Nightcord Clients (Android & Windows x64)
+# Nightcord Clients (Android, iOS, Windows x64 & Linux x64)
 
 Independent native client wrappers for [Nightcord](https://nightcord.esahhk.xyz/) (upstream web repository: [`esahhk/nightcord_fan`](https://github.com/esahhk/nightcord_fan)).
 
 - **Android**: Capacitor 8 (`clients/android/`, Application ID `xyz.esahhk.nightcord`) -> Signed Release `.apk` & `.aab`
+- **iOS**: Capacitor 8 (`clients/ios/`, Bundle ID `xyz.esahhk.nightcord`) -> `.ipa`
 - **Windows x64**: Tauri 2 + WebView2 (`clients/desktop/`, Identifier `xyz.esahhk.nightcord`) -> `.exe` (NSIS) & `.msi` (WiX)
+- **Linux x64**: Tauri 2 + WebKitGTK (`clients/desktop/`, Identifier `xyz.esahhk.nightcord`) -> Portable `.tar.gz`
 
 ## Core Behavior
 
-1. **Same-Origin Remote + Versioned Offline Cache**:
-   - Both clients always execute under Origin `https://nightcord.esahhk.xyz` so `localStorage`, `sessionStorage`, `IndexedDB` (`nightcord_local_media_v1`), user chat logs, and local AI API keys stay unified across online/offline sessions and web updates.
-   - Startup checks `https://nightcord.esahhk.xyz/` for new HTML/JS/CSS/static assets, downloads updates into `staging/`, validates SHA-256 checksums in `manifest.json`, and atomically promotes to `versions/<id>/` + `current.json`.
-   - Incomplete/corrupted updates are discarded automatically while leaving the last verified version intact. First launch requires network connectivity to populate the initial verified bundle.
-2. **File Exports & Media**:
-   - Android streams large `blob:` exports in 512 KB chunks directly to `MediaStore.Downloads/Nightcord` (`android.permission.RECORD_AUDIO` granted only on trusted origin).
-   - Windows handles `blob:` / `data:` downloads via WebView2 without extra Tauri IPC permissions (`permissions: []`, `withGlobalTauri: false`).
+1. **Priority GitHub `version.json` Check + Versioned SHA-256 Offline Cache**:
+   - Every launch first checks [`https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json`](https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json).
+   - If the remote version matches the verified local `manifest.json` / `current.json` `remoteVersion`, clients skip requesting site HTML/static assets and boot straight from the verified local cache while keeping `/api/*` passthrough live.
+   - If the version changed (or no local bundle exists yet), clients show the Nightcord rounded squircle icon and real-time progress bar while downloading into `staging/`, verifying SHA-256 checksums, and atomically promoting to `versions/<id>/` + `current.json`. Incomplete updates roll back cleanly to the last working version.
+2. **Permissions & File Exports**:
+   - Microphone capture is scoped strictly to trusted Nightcord/loopback origins across all four platforms (`android.permission.RECORD_AUDIO`, `NSMicrophoneUsageDescription`, WebView2/WebKitGTK `on_permission_request`).
+   - File exports stream cleanly via Android SAF (`ACTION_CREATE_DOCUMENT`), iOS `UIDocumentPickerViewController`, and desktop WebView downloads without exposing arbitrary local APIs.
 
-## Android Release Signing (GitHub Secrets)
+## Release Signing (GitHub Secrets)
 
-On Windows PowerShell (with JDK installed):
-
-```powershell
-keytool -genkeypair -v `
-  -keystore nightcord-release.jks `
-  -alias nightcord `
-  -keyalg RSA `
-  -keysize 4096 `
-  -validity 10000
-
-[Convert]::ToBase64String([IO.File]::ReadAllBytes("nightcord-release.jks")) | Set-Clipboard
-```
-
-Configure these four GitHub Repository Secrets before triggering `.github/workflows/release-clients.yml`:
+### Android (Required for Release APK & AAB)
 - `ANDROID_KEYSTORE_BASE64`
 - `ANDROID_KEYSTORE_PASSWORD`
 - `ANDROID_KEY_ALIAS`
 - `ANDROID_KEY_PASSWORD`
 
-Keep `.jks` and `keystore.properties` out of Git at all times (use `clients/android/android/keystore.properties.example` as a local template only).
+### iOS (Optional — Unsigned IPA Fallback Included)
+When these three secrets are set, GitHub Actions exports a signed `.ipa`; when omitted, CI generates an unsigned sideloadable `Nightcord-v<VER>-ios.ipa`:
+- `IOS_CERTIFICATE_BASE64`
+- `IOS_CERTIFICATE_PASSWORD`
+- `IOS_PROVISION_PROFILE_BASE64`
+
+Keep `.jks`, `keystore.properties`, `.p12`, and `.mobileprovision` files out of Git at all times.

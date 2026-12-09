@@ -4,6 +4,8 @@ import path from 'node:path';
 
 export const TRUSTED_HOST = 'nightcord.esahhk.xyz';
 export const TRUSTED_ORIGIN = `https://${TRUSTED_HOST}`;
+export const VERSION_MANIFEST_URL =
+  'https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json';
 
 export const CORE_NIGHTCORD_PATHS = [
   '/favicon.svg',
@@ -15,6 +17,31 @@ export const CORE_NIGHTCORD_PATHS = [
 ];
 
 const STATIC_EXT_RE = /\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|json|txt)$/i;
+
+export function parseRemoteVersionManifest(rawPayload) {
+  const text = Buffer.isBuffer(rawPayload)
+    ? rawPayload.toString('utf8')
+    : typeof rawPayload === 'string'
+      ? rawPayload
+      : '';
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('Invalid remote version.json payload');
+  }
+  const version = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
+  if (
+    !version ||
+    version.length > 64 ||
+    /[\s/\\]/.test(version) ||
+    version.includes('..') ||
+    !/^[\x21-\x7E]+$/.test(version)
+  ) {
+    throw new Error(`Invalid version field in version.json: "${version}"`);
+  }
+  return version;
+}
 
 export function sha256Hex(buffer) {
   return crypto.createHash('sha256').update(buffer).digest('hex');
@@ -224,17 +251,85 @@ export class VersionedBundleStore {
     }
   }
 
+  async readVersionManifest(versionId) {
+    if (!versionId || versionId.includes('..') || versionId.includes('/') || versionId.includes('\\')) {
+      return null;
+    }
+    try {
+      const manifestRaw = await fs.readFile(path.join(this.versionsDir, versionId, 'manifest.json'), 'utf8');
+      return JSON.parse(manifestRaw);
+    } catch {
+      return null;
+    }
+  }
+
   async writeJsonAtomic(targetPath, data) {
     const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
     await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
     await fs.rename(tmpPath, targetPath);
   }
 
-  async syncWithFetcher(fetcher) {
+  async syncWithFetcher(fetcher, options = {}) {
     await this.ensureLayout();
     const current = await this.readCurrentPointer();
     const hasValidCurrent = current ? await this.verifyVersionComplete(current.activeVersionId) : false;
     const activeBefore = hasValidCurrent ? current.activeVersionId : null;
+    const activeManifest = activeBefore ? await this.readVersionManifest(activeBefore) : null;
+    const activeRemoteVersion =
+      activeBefore
+        ? (typeof current?.remoteVersion === 'string' && current.remoteVersion.trim()
+            ? current.remoteVersion.trim()
+            : typeof activeManifest?.remoteVersion === 'string' && activeManifest.remoteVersion.trim()
+              ? activeManifest.remoteVersion.trim()
+              : null)
+        : null;
+
+    let resolvedRemoteVersion = null;
+    if (typeof options.fetchVersionManifest === 'function') {
+      try {
+        const versionPayload = await options.fetchVersionManifest();
+        resolvedRemoteVersion = parseRemoteVersionManifest(versionPayload);
+      } catch (error) {
+        if (activeBefore) {
+          return {
+            status: error?.isOffline ? 'offline_cached' : 'update_failed_fallback',
+            canEnterApp: true,
+            activeVersionId: activeBefore,
+            remoteVersion: activeRemoteVersion,
+            skippedSiteRequests: true,
+            errorMessage: String(error?.message || error),
+          };
+        }
+        if (error?.isOffline) {
+          return {
+            status: 'first_boot_offline',
+            canEnterApp: false,
+            activeVersionId: null,
+            remoteVersion: null,
+            errorMessage: String(error?.message || error),
+          };
+        }
+        // First boot only: if version.json endpoint returns non-network error (e.g. HTTP 503), fall through to full bundle sync.
+        resolvedRemoteVersion = null;
+      }
+
+      if (activeBefore && resolvedRemoteVersion && activeRemoteVersion === resolvedRemoteVersion) {
+        await this.writeJsonAtomic(this.currentPointerFile, {
+          activeVersionId: activeBefore,
+          remoteVersion: resolvedRemoteVersion,
+          updatedAt: current?.updatedAt || new Date().toISOString(),
+          lastCheckedAt: new Date().toISOString(),
+        });
+        return {
+          status: 'up_to_date',
+          canEnterApp: true,
+          activeVersionId: activeBefore,
+          remoteVersion: resolvedRemoteVersion,
+          skippedSiteRequests: true,
+          fileCount: Object.keys(activeManifest?.files || {}).length,
+        };
+      }
+    }
 
     let stagePath = null;
     try {
@@ -274,8 +369,15 @@ export class VersionedBundleStore {
 
       const versionId = buildVersionId(indexSha, fileHashes);
       if (activeBefore && activeBefore === versionId) {
+        if (resolvedRemoteVersion && activeManifest && activeManifest.remoteVersion !== resolvedRemoteVersion) {
+          await this.writeJsonAtomic(
+            path.join(this.versionsDir, activeBefore, 'manifest.json'),
+            { ...activeManifest, remoteVersion: resolvedRemoteVersion },
+          );
+        }
         await this.writeJsonAtomic(this.currentPointerFile, {
           activeVersionId: activeBefore,
+          remoteVersion: resolvedRemoteVersion ?? activeRemoteVersion,
           updatedAt: current?.updatedAt || new Date().toISOString(),
           lastCheckedAt: new Date().toISOString(),
         });
@@ -283,6 +385,8 @@ export class VersionedBundleStore {
           status: 'up_to_date',
           canEnterApp: true,
           activeVersionId: activeBefore,
+          remoteVersion: resolvedRemoteVersion ?? activeRemoteVersion,
+          skippedSiteRequests: false,
           fileCount: downloaded.size,
         };
       }
@@ -299,6 +403,7 @@ export class VersionedBundleStore {
 
       const manifest = {
         versionId,
+        remoteVersion: resolvedRemoteVersion,
         origin: TRUSTED_ORIGIN,
         createdAt: new Date().toISOString(),
         files: fileHashes,
@@ -318,6 +423,7 @@ export class VersionedBundleStore {
 
       await this.writeJsonAtomic(this.currentPointerFile, {
         activeVersionId: versionId,
+        remoteVersion: resolvedRemoteVersion,
         updatedAt: new Date().toISOString(),
         lastCheckedAt: new Date().toISOString(),
       });
@@ -334,6 +440,8 @@ export class VersionedBundleStore {
         status: 'updated',
         canEnterApp: true,
         activeVersionId: versionId,
+        remoteVersion: resolvedRemoteVersion,
+        skippedSiteRequests: false,
         fileCount: downloaded.size,
       };
     } catch (error) {
@@ -345,6 +453,7 @@ export class VersionedBundleStore {
           status: error?.isOffline ? 'offline_cached' : 'update_failed_fallback',
           canEnterApp: true,
           activeVersionId: activeBefore,
+          remoteVersion: activeRemoteVersion,
           errorMessage: String(error?.message || error),
         };
       }
@@ -352,6 +461,7 @@ export class VersionedBundleStore {
         status: 'first_boot_offline',
         canEnterApp: false,
         activeVersionId: null,
+        remoteVersion: null,
         errorMessage: String(error?.message || error),
       };
     }

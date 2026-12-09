@@ -9,9 +9,18 @@ use url::Url;
 
 pub const TRUSTED_HOST: &str = "nightcord.esahhk.xyz";
 pub const TRUSTED_ORIGIN: &str = "https://nightcord.esahhk.xyz";
+pub const VERSION_MANIFEST_URL: &str =
+    "https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json";
 
+const MAX_VERSION_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
 const USER_AGENT: &str = "NightcordClient/2.7.0 (Windows)";
+#[cfg(target_os = "linux")]
+const USER_AGENT: &str = "NightcordClient/2.7.0 (Linux)";
+#[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
+const USER_AGENT: &str = "NightcordClient/2.7.0 (Desktop)";
 
 const CORE_PATHS: &[&str] = &[
     "/favicon.svg",
@@ -35,31 +44,36 @@ pub enum SyncStatus {
     UpdateFailed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncProgress {
     pub status: SyncStatus,
     pub completed: usize,
     pub total: usize,
     pub percent: i32,
+    pub remote_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ActiveBundle {
     pub version_id: String,
     pub version_dir: PathBuf,
+    pub remote_version: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 pub struct SyncOutcome {
     pub status: SyncStatus,
     pub active: Option<ActiveBundle>,
+    pub skipped_site_requests: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CurrentPointer {
     active_version_id: String,
+    #[serde(default)]
+    remote_version: Option<String>,
     updated_at: u64,
 }
 
@@ -67,6 +81,8 @@ struct CurrentPointer {
 #[serde(rename_all = "camelCase")]
 struct BundleManifest {
     version_id: String,
+    #[serde(default)]
+    remote_version: Option<String>,
     origin: String,
     created_at: u64,
     files: BTreeMap<String, String>,
@@ -92,6 +108,108 @@ fn compute_download_percent(done: usize, total: usize) -> i32 {
     pct.clamp(5, 84)
 }
 
+pub fn parse_remote_version_manifest(bytes: &[u8]) -> Result<String, String> {
+    let val: serde_json::Value =
+        serde_json::from_slice(bytes).map_err(|_| "Invalid version.json JSON payload".to_string())?;
+    let raw = val
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if raw.is_empty()
+        || raw.len() > 64
+        || has_unsafe_segments(raw)
+        || raw.contains('/')
+        || !raw.bytes().all(|b| (0x21..=0x7E).contains(&b))
+    {
+        return Err(format!("Invalid version field in version.json: {raw}"));
+    }
+    Ok(raw.to_string())
+}
+
+fn is_allowed_version_redirect(url: &Url) -> bool {
+    url.scheme().eq_ignore_ascii_case("https")
+        && url
+            .host_str()
+            .map(|h| {
+                h.eq_ignore_ascii_case("raw.githubusercontent.com")
+                    || h.eq_ignore_ascii_case("github.com")
+            })
+            .unwrap_or(false)
+}
+
+pub fn fetch_version_manifest_live(agent: &ureq::Agent) -> Result<Vec<u8>, FetchError> {
+    let mut current = Url::parse(VERSION_MANIFEST_URL).map_err(|e| FetchError {
+        message: format!("Invalid version.json URL: {e}"),
+        is_network: false,
+    })?;
+
+    for _ in 0..3 {
+        let response = agent
+            .get(current.as_str())
+            .set("User-Agent", USER_AGENT)
+            .set("Cache-Control", "no-cache")
+            .set("Accept", "application/json")
+            .call();
+
+        match response {
+            Ok(resp) => {
+                let code = resp.status();
+                if matches!(code, 301 | 302 | 307 | 308) {
+                    let loc = resp.header("Location").ok_or_else(|| FetchError {
+                        message: "Redirect missing Location fetching version.json".to_string(),
+                        is_network: false,
+                    })?;
+                    let next = current.join(loc).map_err(|e| FetchError {
+                        message: format!("Invalid redirect URL: {e}"),
+                        is_network: false,
+                    })?;
+                    if !is_allowed_version_redirect(&next) {
+                        return Err(FetchError {
+                            message: "Rejected untrusted redirect host for version.json".to_string(),
+                            is_network: false,
+                        });
+                    }
+                    current = next;
+                    continue;
+                }
+                let mut reader = resp
+                    .into_reader()
+                    .take((MAX_VERSION_MANIFEST_BYTES + 1) as u64);
+                let mut buf = Vec::new();
+                reader.read_to_end(&mut buf).map_err(|e| FetchError {
+                    message: format!("Read error fetching version.json: {e}"),
+                    is_network: true,
+                })?;
+                if buf.len() > MAX_VERSION_MANIFEST_BYTES {
+                    return Err(FetchError {
+                        message: "version.json exceeds size cap".to_string(),
+                        is_network: false,
+                    });
+                }
+                return Ok(buf);
+            }
+            Err(ureq::Error::Transport(t)) => {
+                return Err(FetchError {
+                    message: format!("Transport error fetching version.json: {t}"),
+                    is_network: true,
+                });
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(FetchError {
+                    message: format!("HTTP {code} fetching version.json"),
+                    is_network: false,
+                });
+            }
+        }
+    }
+
+    Err(FetchError {
+        message: "Too many redirects fetching version.json".to_string(),
+        is_network: false,
+    })
+}
+
 pub fn prepare_on_launch<F>(cache_root: &Path, mut on_status: F) -> SyncOutcome
 where
     F: FnMut(SyncStatus),
@@ -103,44 +221,55 @@ pub fn prepare_on_launch_with_progress<F>(cache_root: &Path, mut on_progress: F)
 where
     F: FnMut(SyncProgress),
 {
+    let version_agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout_read(Duration::from_secs(8))
+        .redirects(0)
+        .build();
+
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(15))
         .redirects(0)
         .build();
 
-    prepare_with_progress_fetcher(cache_root, &mut on_progress, |asset_path| {
-        let full_url = format!("{TRUSTED_ORIGIN}{asset_path}");
-        let response = agent
-            .get(&full_url)
-            .set("User-Agent", USER_AGENT)
-            .set("Cache-Control", "no-cache")
-            .call()
-            .map_err(|err| match err {
-                ureq::Error::Transport(t) => FetchError {
-                    message: format!("Transport error fetching {asset_path}: {t}"),
-                    is_network: true,
-                },
-                ureq::Error::Status(code, _) => FetchError {
-                    message: format!("HTTP {code} fetching {asset_path}"),
-                    is_network: false,
-                },
-            })?;
+    prepare_with_version_and_site_fetchers(
+        cache_root,
+        &mut on_progress,
+        Some(&|| fetch_version_manifest_live(&version_agent)),
+        |asset_path| {
+            let full_url = format!("{TRUSTED_ORIGIN}{asset_path}");
+            let response = agent
+                .get(&full_url)
+                .set("User-Agent", USER_AGENT)
+                .set("Cache-Control", "no-cache")
+                .call()
+                .map_err(|err| match err {
+                    ureq::Error::Transport(t) => FetchError {
+                        message: format!("Transport error fetching {asset_path}: {t}"),
+                        is_network: true,
+                    },
+                    ureq::Error::Status(code, _) => FetchError {
+                        message: format!("HTTP {code} fetching {asset_path}"),
+                        is_network: false,
+                    },
+                })?;
 
-        let mut reader = response.into_reader().take((MAX_ASSET_BYTES + 1) as u64);
-        let mut buf = Vec::new();
-        reader.read_to_end(&mut buf).map_err(|e| FetchError {
-            message: format!("Read error fetching {asset_path}: {e}"),
-            is_network: true,
-        })?;
-        if buf.len() > MAX_ASSET_BYTES {
-            return Err(FetchError {
-                message: format!("Asset exceeds size cap: {asset_path}"),
-                is_network: false,
-            });
-        }
-        Ok(buf)
-    })
+            let mut reader = response.into_reader().take((MAX_ASSET_BYTES + 1) as u64);
+            let mut buf = Vec::new();
+            reader.read_to_end(&mut buf).map_err(|e| FetchError {
+                message: format!("Read error fetching {asset_path}: {e}"),
+                is_network: true,
+            })?;
+            if buf.len() > MAX_ASSET_BYTES {
+                return Err(FetchError {
+                    message: format!("Asset exceeds size cap: {asset_path}"),
+                    is_network: false,
+                });
+            }
+            Ok(buf)
+        },
+    )
 }
 
 pub fn prepare_with_fetcher<F, Fetch>(
@@ -159,6 +288,19 @@ where
 pub fn prepare_with_progress_fetcher<F, Fetch>(
     cache_root: &Path,
     on_progress: &mut F,
+    fetcher: Fetch,
+) -> SyncOutcome
+where
+    F: FnMut(SyncProgress),
+    Fetch: FnMut(&str) -> Result<Vec<u8>, FetchError>,
+{
+    prepare_with_version_and_site_fetchers(cache_root, on_progress, None, fetcher)
+}
+
+pub fn prepare_with_version_and_site_fetchers<F, Fetch>(
+    cache_root: &Path,
+    on_progress: &mut F,
+    version_fetcher: Option<&dyn Fn() -> Result<Vec<u8>, FetchError>>,
     mut fetcher: Fetch,
 ) -> SyncOutcome
 where
@@ -173,13 +315,99 @@ where
     let _ = fs::create_dir_all(&versions_dir);
 
     let existing_active = read_verified_active(&versions_dir, &current_file);
+    let existing_remote_version = existing_active
+        .as_ref()
+        .and_then(|a| a.remote_version.clone());
 
     on_progress(SyncProgress {
         status: SyncStatus::Checking,
         completed: 0,
         total: 0,
         percent: -1,
+        remote_version: existing_remote_version.clone(),
     });
+
+    let mut resolved_remote_version: Option<String> = None;
+    if let Some(v_fetch) = version_fetcher {
+        match v_fetch() {
+            Ok(ver_bytes) => match parse_remote_version_manifest(&ver_bytes) {
+                Ok(parsed) => resolved_remote_version = Some(parsed),
+                Err(_) => {
+                    if let Some(cur) = existing_active {
+                        on_progress(SyncProgress {
+                            status: SyncStatus::UpdateFailed,
+                            completed: 1,
+                            total: 1,
+                            percent: 100,
+                            remote_version: existing_remote_version,
+                        });
+                        return SyncOutcome {
+                            status: SyncStatus::UpdateFailed,
+                            active: Some(cur),
+                            skipped_site_requests: true,
+                        };
+                    }
+                    resolved_remote_version = None;
+                }
+            },
+            Err(err) => {
+                if let Some(cur) = existing_active {
+                    let status = if err.is_network {
+                        SyncStatus::OfflineCached
+                    } else {
+                        SyncStatus::UpdateFailed
+                    };
+                    on_progress(SyncProgress {
+                        status,
+                        completed: 1,
+                        total: 1,
+                        percent: 100,
+                        remote_version: existing_remote_version,
+                    });
+                    return SyncOutcome {
+                        status,
+                        active: Some(cur),
+                        skipped_site_requests: true,
+                    };
+                }
+                if err.is_network {
+                    on_progress(SyncProgress {
+                        status: SyncStatus::FirstBootOffline,
+                        completed: 0,
+                        total: 0,
+                        percent: -1,
+                        remote_version: None,
+                    });
+                    return SyncOutcome {
+                        status: SyncStatus::FirstBootOffline,
+                        active: None,
+                        skipped_site_requests: true,
+                    };
+                }
+                resolved_remote_version = None;
+            }
+        }
+
+        if let (Some(ref cur), Some(ref remote_ver)) = (&existing_active, &resolved_remote_version) {
+            if cur.remote_version.as_deref() == Some(remote_ver.as_str()) {
+                let _ = write_current_pointer(&current_file, &cur.version_id, Some(remote_ver.as_str()));
+                on_progress(SyncProgress {
+                    status: SyncStatus::UsingLocal,
+                    completed: 1,
+                    total: 1,
+                    percent: 100,
+                    remote_version: Some(remote_ver.clone()),
+                });
+                return SyncOutcome {
+                    status: SyncStatus::UsingLocal,
+                    active: Some(cur.clone()),
+                    skipped_site_requests: true,
+                };
+            }
+        }
+    }
+
+    let progress_ver = resolved_remote_version.clone().or_else(|| existing_remote_version.clone());
 
     let mut stage_subdir: Option<PathBuf> = None;
     let attempt: Result<SyncOutcome, (String, bool)> = (|| {
@@ -205,6 +433,7 @@ where
             completed: downloaded.len(),
             total: known_assets.len(),
             percent: compute_download_percent(downloaded.len(), known_assets.len()),
+            remote_version: progress_ver.clone(),
         });
 
         while let Some(next_path) = queue.pop_front() {
@@ -230,6 +459,7 @@ where
                 completed: downloaded.len(),
                 total: known_assets.len(),
                 percent: compute_download_percent(downloaded.len(), known_assets.len()),
+                remote_version: progress_ver.clone(),
             });
         }
 
@@ -239,6 +469,7 @@ where
             completed: 0,
             total: total_assets,
             percent: 85,
+            remote_version: progress_ver.clone(),
         });
 
         let mut file_hashes = BTreeMap::new();
@@ -251,22 +482,31 @@ where
                 completed: done,
                 total: total_assets,
                 percent: pct.clamp(85, 90),
+                remote_version: progress_ver.clone(),
             });
         }
 
         let new_version_id = compute_version_id(&index_sha, &file_hashes);
         if let Some(ref cur) = existing_active {
             if cur.version_id == new_version_id && verify_version_dir(&cur.version_dir) {
-                let _ = write_current_pointer(&current_file, &new_version_id);
+                let effective_ver = resolved_remote_version.clone().or_else(|| cur.remote_version.clone());
+                if let Some(ref rv) = resolved_remote_version {
+                    update_manifest_remote_version(&cur.version_dir, rv);
+                }
+                let _ = write_current_pointer(&current_file, &new_version_id, effective_ver.as_deref());
                 on_progress(SyncProgress {
                     status: SyncStatus::UsingLocal,
                     completed: total_assets,
                     total: total_assets,
                     percent: 100,
+                    remote_version: effective_ver.clone(),
                 });
+                let mut updated_cur = cur.clone();
+                updated_cur.remote_version = effective_ver;
                 return Ok(SyncOutcome {
                     status: SyncStatus::UsingLocal,
-                    active: Some(cur.clone()),
+                    active: Some(updated_cur),
+                    skipped_site_requests: false,
                 });
             }
         }
@@ -289,11 +529,13 @@ where
                 completed: done,
                 total: total_assets,
                 percent: pct.clamp(90, 95),
+                remote_version: progress_ver.clone(),
             });
         }
 
         let manifest = BundleManifest {
             version_id: new_version_id.clone(),
+            remote_version: resolved_remote_version.clone(),
             origin: TRUSTED_ORIGIN.to_string(),
             created_at: epoch_millis(),
             files: file_hashes,
@@ -316,6 +558,7 @@ where
             completed: total_assets,
             total: total_assets,
             percent: 97,
+            remote_version: progress_ver.clone(),
         });
 
         if !verify_version_dir(&final_version_dir) {
@@ -323,7 +566,7 @@ where
             return Err(("Promoted bundle failed SHA-256 verification".to_string(), false));
         }
 
-        write_current_pointer(&current_file, &new_version_id)
+        write_current_pointer(&current_file, &new_version_id, resolved_remote_version.as_deref())
             .map_err(|e| (format!("Commit current.json failed: {e}"), false))?;
 
         prune_old_versions(&versions_dir, &new_version_id);
@@ -333,13 +576,16 @@ where
             completed: total_assets,
             total: total_assets,
             percent: 100,
+            remote_version: resolved_remote_version.clone(),
         });
         Ok(SyncOutcome {
             status: SyncStatus::Updated,
             active: Some(ActiveBundle {
                 version_id: new_version_id,
                 version_dir: final_version_dir,
+                remote_version: resolved_remote_version,
             }),
+            skipped_site_requests: false,
         })
     })();
 
@@ -355,15 +601,18 @@ where
                 } else {
                     SyncStatus::UpdateFailed
                 };
+                let cur_ver = cur.remote_version.clone();
                 on_progress(SyncProgress {
                     status,
                     completed: 1,
                     total: 1,
                     percent: 100,
+                    remote_version: cur_ver,
                 });
                 SyncOutcome {
                     status,
                     active: Some(cur),
+                    skipped_site_requests: false,
                 }
             } else {
                 on_progress(SyncProgress {
@@ -371,10 +620,12 @@ where
                     completed: 0,
                     total: 0,
                     percent: -1,
+                    remote_version: None,
                 });
                 SyncOutcome {
                     status: SyncStatus::FirstBootOffline,
                     active: None,
+                    skipped_site_requests: false,
                 }
             }
         }
@@ -442,10 +693,36 @@ fn read_verified_active(versions_dir: &Path, current_file: &Path) -> Option<Acti
     if !verify_version_dir(&version_dir) {
         return None;
     }
+    let remote_version = ptr
+        .remote_version
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            let manifest_raw = fs::read_to_string(version_dir.join("manifest.json")).ok()?;
+            let manifest: BundleManifest = serde_json::from_str(&manifest_raw).ok()?;
+            manifest.remote_version.filter(|s| !s.trim().is_empty())
+        });
     Some(ActiveBundle {
         version_id: ptr.active_version_id,
         version_dir,
+        remote_version,
     })
+}
+
+fn update_manifest_remote_version(version_dir: &Path, remote_version: &str) {
+    let manifest_path = version_dir.join("manifest.json");
+    let Ok(raw) = fs::read_to_string(&manifest_path) else {
+        return;
+    };
+    let Ok(mut manifest) = serde_json::from_str::<BundleManifest>(&raw) else {
+        return;
+    };
+    if manifest.remote_version.as_deref() == Some(remote_version) {
+        return;
+    }
+    manifest.remote_version = Some(remote_version.to_string());
+    if let Ok(payload) = serde_json::to_vec_pretty(&manifest) {
+        let _ = fs::write(&manifest_path, payload);
+    }
 }
 
 fn verify_version_dir(version_dir: &Path) -> bool {
@@ -477,9 +754,14 @@ fn verify_version_dir(version_dir: &Path) -> bool {
     true
 }
 
-fn write_current_pointer(current_file: &Path, version_id: &str) -> std::io::Result<()> {
+fn write_current_pointer(
+    current_file: &Path,
+    version_id: &str,
+    remote_version: Option<&str>,
+) -> std::io::Result<()> {
     let ptr = CurrentPointer {
         active_version_id: version_id.to_string(),
+        remote_version: remote_version.map(ToString::to_string),
         updated_at: epoch_millis(),
     };
     let payload = serde_json::to_vec_pretty(&ptr).map_err(std::io::Error::other)?;
@@ -735,14 +1017,30 @@ fn guess_mime_type(asset_path: &str) -> &'static str {
         "image/jpeg"
     } else if lower.ends_with(".webp") {
         "image/webp"
+    } else if lower.ends_with(".gif") {
+        "image/gif"
     } else if lower.ends_with(".ico") {
         "image/x-icon"
     } else if lower.ends_with(".json") {
         "application/json; charset=utf-8"
+    } else if lower.ends_with(".txt") {
+        "text/plain; charset=utf-8"
     } else if lower.ends_with(".woff2") {
         "font/woff2"
     } else if lower.ends_with(".woff") {
         "font/woff"
+    } else if lower.ends_with(".ttf") {
+        "font/ttf"
+    } else if lower.ends_with(".mp3") {
+        "audio/mpeg"
+    } else if lower.ends_with(".wav") {
+        "audio/wav"
+    } else if lower.ends_with(".ogg") {
+        "audio/ogg"
+    } else if lower.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower.ends_with(".wasm") {
+        "application/wasm"
     } else {
         "application/octet-stream"
     }
@@ -839,6 +1137,78 @@ mod tests {
         let resolved = resolve_cached_file(&active_v1, "https://nightcord.esahhk.xyz/assets/index-111.js");
         assert!(resolved.is_some());
         assert!(resolve_cached_file(&active_v1, "https://nightcord.esahhk.xyz/api/hit").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn github_version_json_match_skips_site_and_mismatch_updates_atomically() {
+        use std::cell::Cell;
+
+        let tmp = std::env::temp_dir().join(format!("nc-rust-ver-{}", epoch_millis()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let v1_site_reqs = Cell::new(0usize);
+        let first = prepare_with_version_and_site_fetchers(
+            &tmp,
+            &mut |_| {},
+            Some(&|| Ok(br#"{"version":"2.7.1"}"#.to_vec())),
+            |p| {
+                v1_site_reqs.set(v1_site_reqs.get() + 1);
+                mock_bundle_response(p, "/assets/index-111.js", "/assets/index-111.css", None)
+            },
+        );
+        assert_eq!(first.status, SyncStatus::Updated);
+        assert!(v1_site_reqs.get() > 0);
+        assert_eq!(
+            first.active.as_ref().unwrap().remote_version.as_deref(),
+            Some("2.7.1")
+        );
+
+        let matched_site_reqs = Cell::new(0usize);
+        let matched = prepare_with_version_and_site_fetchers(
+            &tmp,
+            &mut |_| {},
+            Some(&|| Ok(br#"{"version":"2.7.1"}"#.to_vec())),
+            |p| {
+                matched_site_reqs.set(matched_site_reqs.get() + 1);
+                mock_bundle_response(p, "/assets/index-111.js", "/assets/index-111.css", None)
+            },
+        );
+        assert_eq!(matched.status, SyncStatus::UsingLocal);
+        assert!(matched.skipped_site_requests);
+        assert_eq!(matched_site_reqs.get(), 0);
+
+        let failed_bump = prepare_with_version_and_site_fetchers(
+            &tmp,
+            &mut |_| {},
+            Some(&|| Ok(br#"{"version":"2.7.2"}"#.to_vec())),
+            |p| {
+                mock_bundle_response(
+                    p,
+                    "/assets/index-222.js",
+                    "/assets/index-222.css",
+                    Some("/assets/index-222.js"),
+                )
+            },
+        );
+        assert_eq!(failed_bump.status, SyncStatus::UpdateFailed);
+        assert_eq!(
+            failed_bump.active.as_ref().unwrap().remote_version.as_deref(),
+            Some("2.7.1")
+        );
+
+        let ok_bump = prepare_with_version_and_site_fetchers(
+            &tmp,
+            &mut |_| {},
+            Some(&|| Ok(br#"{"version":"2.7.2"}"#.to_vec())),
+            |p| mock_bundle_response(p, "/assets/index-222.js", "/assets/index-222.css", None),
+        );
+        assert_eq!(ok_bump.status, SyncStatus::Updated);
+        assert_eq!(
+            ok_bump.active.as_ref().unwrap().remote_version.as_deref(),
+            Some("2.7.2")
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

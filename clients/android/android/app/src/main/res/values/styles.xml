@@ -1,20 +1,41 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
 
-    <style name="AppTheme" parent="Theme.AppCompat.DayNight.DarkActionBar">
+    <style name="NightcordPlatformAlertDialog" parent="@android:style/Theme.Material.Dialog.Alert">
+        <item name="android:textColorPrimary">#EFEBF5</item>
+        <item name="android:textColorSecondary">#C5BED4</item>
+        <item name="android:colorAccent">@color/colorAccent</item>
+    </style>
+
+    <style name="NightcordAppCompatAlertDialog" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="colorAccent">@color/colorAccent</item>
+        <item name="android:textColorPrimary">#EFEBF5</item>
+        <item name="android:textColorSecondary">#C5BED4</item>
+    </style>
+
+    <style name="AppTheme" parent="Theme.AppCompat">
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
         <item name="colorAccent">@color/colorAccent</item>
-        <item name="android:windowBackground">@color/nightcord_chrome</item>
+        <item name="android:alertDialogTheme">@style/NightcordPlatformAlertDialog</item>
+        <item name="alertDialogTheme">@style/NightcordAppCompatAlertDialog</item>
+        <item name="android:dialogTheme">@style/NightcordPlatformAlertDialog</item>
+        <item name="dialogTheme">@style/NightcordAppCompatAlertDialog</item>
     </style>
 
-    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+    <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.NoActionBar">
         <item name="windowActionBar">false</item>
         <item name="windowNoTitle">true</item>
-        <item name="android:windowBackground">@color/nightcord_chrome</item>
+        <item name="colorPrimary">@color/colorPrimary</item>
+        <item name="colorPrimaryDark">@color/colorPrimaryDark</item>
+        <item name="colorAccent">@color/colorAccent</item>
         <item name="android:statusBarColor">@color/nightcord_chrome</item>
         <item name="android:navigationBarColor">@color/nightcord_chrome</item>
         <item name="android:windowLightStatusBar">false</item>
+        <item name="android:alertDialogTheme">@style/NightcordPlatformAlertDialog</item>
+        <item name="alertDialogTheme">@style/NightcordAppCompatAlertDialog</item>
+        <item name="android:dialogTheme">@style/NightcordPlatformAlertDialog</item>
+        <item name="dialogTheme">@style/NightcordAppCompatAlertDialog</item>
     </style>
 
     <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
@@ -22,7 +43,6 @@
         <item name="windowSplashScreenAnimatedIcon">@mipmap/ic_launcher_foreground</item>
         <item name="windowSplashScreenIconBackgroundColor">@color/ic_launcher_background</item>
         <item name="postSplashScreenTheme">@style/AppTheme.NoActionBar</item>
-        <item name="android:background">@drawable/splash</item>
         <item name="android:windowBackground">@color/nightcord_chrome</item>
         <item name="android:statusBarColor">@color/nightcord_chrome</item>
         <item name="android:navigationBarColor">@color/nightcord_chrome</item>

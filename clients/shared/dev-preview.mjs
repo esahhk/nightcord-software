@@ -39,30 +39,36 @@ const LANDING_HTML = `<!doctype html>
       .dots { display: flex; gap: 8px; }
       .dot { width: 11px; height: 11px; border-radius: 50%; }
       .wrap {
-        max-width: 960px;
+        max-width: 980px;
         margin: 0 auto;
-        padding: 28px 20px 40px;
+        padding: 24px 20px 40px;
         display: grid;
-        gap: 18px;
+        gap: 16px;
       }
       .panel {
         background: #3e365b;
         border: 1px solid #6b6483;
         border-radius: 10px;
-        padding: 20px;
+        padding: 18px 20px;
       }
-      h1 { margin: 0 0 8px; font-size: 18px; color: #ffffff; }
+      .hero {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+      }
+      .hero-icon { flex-shrink: 0; }
+      h1 { margin: 0 0 6px; font-size: 18px; color: #ffffff; }
       h2 { margin: 0 0 10px; font-size: 15px; color: #ffffff; }
       p { margin: 0; font-size: 13.5px; line-height: 1.65; color: #dcd7e5; }
       .grid {
         display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr));
         gap: 14px;
       }
       .meta {
         font-size: 12.5px;
         color: #c5bed4;
-        line-height: 1.75;
+        line-height: 1.85;
       }
       code {
         background: #2c2946;
@@ -70,6 +76,7 @@ const LANDING_HTML = `<!doctype html>
         border-radius: 4px;
         color: #efebf5;
         font-size: 12px;
+        white-space: nowrap;
       }
       .preview-controls {
         display: flex;
@@ -87,10 +94,14 @@ const LANDING_HTML = `<!doctype html>
         border-radius: 6px;
         cursor: pointer;
       }
-      .btn:hover { background: #6b6483; }
+      .btn:hover,
+      .btn.active {
+        background: #6b6483;
+        border-color: #45ddfd;
+      }
       iframe {
         width: 100%;
-        height: 360px;
+        height: 390px;
         border: 1px solid #29203b;
         border-radius: 8px;
         background: #51476a;
@@ -107,53 +118,88 @@ const LANDING_HTML = `<!doctype html>
       </span>
     </header>
     <main class="wrap">
-      <section class="panel">
-        <h1>Nightcord Android &amp; Windows x64 Clients</h1>
-        <p>
-          独立客户端工程，加载官方站点 <code>https://nightcord.esahhk.xyz/</code>，提供同源版本化离线缓存、SHA-256 校验、原子更新回滚及大文件/录音支持。
-        </p>
+      <section class="panel hero">
+        <svg class="hero-icon" width="52" height="52" viewBox="0 0 100 100" aria-hidden="true">
+          <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
+          <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
+          <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
+          <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
+        </svg>
+        <div>
+          <h1>Nightcord Multi-Platform Clients</h1>
+          <p>
+            启动时优先核对 GitHub <code>version.json</code> 版本清单；一致时零站点请求直接从本地 SHA-256 验证缓存启动，不一致时在开屏加载条内完成更新并原子切换。
+          </p>
+        </div>
       </section>
       <section class="grid">
         <div class="panel">
           <h2>Android (Capacitor 8)</h2>
           <div class="meta">
             <div>Application ID: <code>xyz.esahhk.nightcord</code></div>
-            <div>交付物: Signed Release <code>APK</code> / <code>AAB</code></div>
+            <div>交付物: Signed <code>APK</code> / <code>AAB</code></div>
             <div>工程路径: <code>clients/android/</code></div>
           </div>
         </div>
         <div class="panel">
-          <h2>Windows x64 (Tauri 2 + WebView2)</h2>
+          <h2>iOS (Capacitor 8)</h2>
+          <div class="meta">
+            <div>Bundle ID: <code>xyz.esahhk.nightcord</code></div>
+            <div>交付物: <code>IPA</code></div>
+            <div>工程路径: <code>clients/ios/</code></div>
+          </div>
+        </div>
+        <div class="panel">
+          <h2>Windows x64 (Tauri 2)</h2>
           <div class="meta">
             <div>Identifier: <code>xyz.esahhk.nightcord</code></div>
             <div>交付物: NSIS <code>EXE</code> / WiX <code>MSI</code></div>
             <div>工程路径: <code>clients/desktop/</code></div>
           </div>
         </div>
+        <div class="panel">
+          <h2>Linux x64 (Tauri 2)</h2>
+          <div class="meta">
+            <div>Identifier: <code>xyz.esahhk.nightcord</code></div>
+            <div>交付物: Portable <code>tar.gz</code></div>
+            <div>工程路径: <code>clients/desktop/</code></div>
+          </div>
+        </div>
       </section>
       <section class="panel">
-        <h2>桌面端启动与离线校验界面预览</h2>
+        <h2>启动加载与版本检查界面预览（桌面端与移动端统一规范）</h2>
         <div class="preview-controls">
-          <button type="button" class="btn" onclick="setPreviewState('checking')">正在检查更新</button>
-          <button type="button" class="btn" onclick="setPreviewState('downloading')">正在下载更新</button>
-          <button type="button" class="btn" onclick="setPreviewState('verifying')">正在验证资源</button>
-          <button type="button" class="btn" onclick="setPreviewState('offline_cached')">离线本地版本</button>
-          <button type="button" class="btn" onclick="setPreviewState('update_failed')">更新失败回滚</button>
-          <button type="button" class="btn" onclick="setPreviewState('first_boot_offline')">首次启动需联网</button>
+          <button type="button" class="btn active" data-state="checking" onclick="setPreviewState('checking', this)">正在检查更新</button>
+          <button type="button" class="btn" data-state="using_local" onclick="setPreviewState('using_local', this)">本地已是最新</button>
+          <button type="button" class="btn" data-state="downloading" onclick="setPreviewState('downloading', this)">正在下载更新</button>
+          <button type="button" class="btn" data-state="verifying" onclick="setPreviewState('verifying', this)">正在验证资源</button>
+          <button type="button" class="btn" data-state="updated" onclick="setPreviewState('updated', this)">更新完成</button>
+          <button type="button" class="btn" data-state="offline_cached" onclick="setPreviewState('offline_cached', this)">离线本地版本</button>
+          <button type="button" class="btn" data-state="update_failed" onclick="setPreviewState('update_failed', this)">更新失败回滚</button>
+          <button type="button" class="btn" data-state="first_boot_offline" onclick="setPreviewState('first_boot_offline', this)">首次启动需联网</button>
         </div>
-        <iframe id="boot-frame" src="/boot-preview" title="Nightcord Windows Boot UI Preview"></iframe>
+        <iframe id="boot-frame" src="/boot-preview" title="Nightcord Boot UI Preview"></iframe>
       </section>
     </main>
     <script>
       var SAMPLE_PROGRESS = {
         checking: { completed: 0, total: 0, percent: -1 },
-        downloading: { completed: 5, total: 14, percent: 36 },
-        verifying: { completed: 12, total: 14, percent: 94 },
-        offline_cached: { completed: 14, total: 14, percent: 100 },
-        update_failed: { completed: 14, total: 14, percent: 100 },
+        using_local: { completed: 1, total: 1, percent: 100, remoteVersion: '2.7.1' },
+        downloading: { completed: 5, total: 14, percent: 36, remoteVersion: '2.7.1' },
+        verifying: { completed: 12, total: 14, percent: 94, remoteVersion: '2.7.1' },
+        updated: { completed: 14, total: 14, percent: 100, remoteVersion: '2.7.1' },
+        offline_cached: { completed: 14, total: 14, percent: 100, remoteVersion: '2.7.1' },
+        update_failed: { completed: 14, total: 14, percent: 100, remoteVersion: '2.7.0' },
         first_boot_offline: { completed: 0, total: 0, percent: -1 }
       };
-      function setPreviewState(state) {
+      function setPreviewState(state, btn) {
+        var buttons = document.querySelectorAll('.preview-controls .btn');
+        for (var i = 0; i < buttons.length; i++) {
+          buttons[i].classList.remove('active');
+        }
+        if (btn) {
+          btn.classList.add('active');
+        }
         var frame = document.getElementById('boot-frame');
         if (frame && frame.contentWindow && typeof frame.contentWindow.__ncSetBootStatus === 'function') {
           frame.contentWindow.__ncSetBootStatus(state, SAMPLE_PROGRESS[state]);
@@ -180,7 +226,7 @@ const server = http.createServer(async (req, res) => {
       res.end(html);
     } catch {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Desktop boot view not found');
+      res.end('Boot view not found');
     }
     return;
   }

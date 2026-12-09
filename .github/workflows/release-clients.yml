@@ -223,9 +223,321 @@ jobs:
             ${{ runner.temp }}/windows-dist/*.msi
           if-no-files-found: error
 
+  build-linux:
+    name: Linux x64 Release (tar.gz)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: clients/desktop/package-lock.json
+
+      - name: Install Tauri Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libssl-dev \
+            libxdo-dev \
+            build-essential
+
+      - name: Setup Rust stable toolchain (x86_64-unknown-linux-gnu)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Cache Rust build dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: clients/desktop/src-tauri
+
+      - name: Install Tauri CLI dependencies
+        working-directory: clients/desktop
+        run: npm ci
+
+      - name: Run Rust offline cache unit tests
+        working-directory: clients/desktop/src-tauri
+        run: cargo test --target x86_64-unknown-linux-gnu
+
+      - name: Resolve Linux release version
+        id: linux_meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ github.event.inputs.version_name }}"
+          fi
+          VER="${VER:-2.7.0}"
+          if [[ ! "${VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid Linux release version: ${VER}" >&2
+            exit 1
+          fi
+          echo "version_name=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Linux x64 binary
+        working-directory: clients/desktop
+        run: |
+          CFG_PATH="${RUNNER_TEMP}/tauri-linux-version.json"
+          printf '{"version":"%s"}\n' "${{ steps.linux_meta.outputs.version_name }}" > "${CFG_PATH}"
+          npx tauri build --ci --target x86_64-unknown-linux-gnu --no-bundle --config "${CFG_PATH}"
+
+      - name: Package Linux x64 tar.gz bundle
+        run: |
+          VER="${{ steps.linux_meta.outputs.version_name }}"
+          BIN_PATH="clients/desktop/src-tauri/target/x86_64-unknown-linux-gnu/release/nightcord-desktop"
+          if [[ ! -x "${BIN_PATH}" ]]; then
+            echo "Missing Linux release binary at ${BIN_PATH}" >&2
+            exit 1
+          fi
+
+          STAGE="${RUNNER_TEMP}/linux-stage/Nightcord-linux-x64"
+          DIST="${RUNNER_TEMP}/linux-dist"
+          mkdir -p "${STAGE}/icons" "${DIST}"
+
+          cp "${BIN_PATH}" "${STAGE}/nightcord"
+          chmod 755 "${STAGE}/nightcord"
+          cp clients/desktop/src-tauri/icons/32x32.png "${STAGE}/icons/32x32.png"
+          cp clients/desktop/src-tauri/icons/128x128.png "${STAGE}/icons/128x128.png"
+          cp clients/desktop/src-tauri/icons/128x128@2x.png "${STAGE}/icons/256x256.png"
+
+          cat > "${STAGE}/nightcord.desktop" <<'EOF'
+          [Desktop Entry]
+          Type=Application
+          Name=Nightcord
+          Comment=Nightcord Desktop Client
+          Exec=nightcord
+          Icon=nightcord
+          Categories=Network;AudioVideo;
+          Terminal=false
+          StartupWMClass=nightcord-desktop
+          EOF
+
+          cat > "${STAGE}/install-desktop-entry.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          mkdir -p "${HOME}/.local/bin" "${HOME}/.local/share/applications" "${HOME}/.local/share/icons/hicolor/256x256/apps"
+          install -m 755 "${DIR}/nightcord" "${HOME}/.local/bin/nightcord"
+          install -m 644 "${DIR}/icons/256x256.png" "${HOME}/.local/share/icons/hicolor/256x256/apps/nightcord.png"
+          sed "s|^Exec=.*|Exec=${HOME}/.local/bin/nightcord|" "${DIR}/nightcord.desktop" > "${HOME}/.local/share/applications/nightcord.desktop"
+          echo "Installed Nightcord to ${HOME}/.local/bin/nightcord"
+          EOF
+          chmod 755 "${STAGE}/install-desktop-entry.sh"
+
+          tar -C "${RUNNER_TEMP}/linux-stage" -czf "${DIST}/Nightcord-v${VER}-linux-x64.tar.gz" "Nightcord-linux-x64"
+
+      - name: Upload Linux x64 Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightcord-linux-x64-release
+          path: ${{ runner.temp }}/linux-dist/*.tar.gz
+          if-no-files-found: error
+
+  build-ios:
+    name: iOS Release (IPA)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: clients/ios/package-lock.json
+
+      - name: Install iOS wrapper dependencies
+        working-directory: clients/ios
+        run: npm ci
+
+      - name: Run client integrity, TypeScript, and offline bundle unit tests
+        run: |
+          npm run build
+          npm --prefix clients/ios run typecheck
+
+      - name: Sync Capacitor iOS project
+        working-directory: clients/ios
+        run: npx cap sync ios
+
+      - name: Resolve iOS release metadata
+        id: ios_meta
+        env:
+          CERT_B64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            RAW_VER="${GITHUB_REF_NAME#v}"
+          else
+            RAW_VER="${{ github.event.inputs.version_name }}"
+          fi
+          RAW_VER="${RAW_VER:-2.7.0}"
+          if [[ ! "${RAW_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid iOS semantic version: ${RAW_VER}" >&2
+            exit 1
+          fi
+
+          BUILD_NUM="${{ github.event.inputs.version_code }}"
+          if [[ -z "${BUILD_NUM}" ]]; then
+            BUILD_NUM="${{ github.run_number }}"
+          fi
+          if [[ ! "${BUILD_NUM}" =~ ^[0-9]+$ ]] || [[ "${BUILD_NUM}" -lt 1 ]]; then
+            echo "Invalid iOS build number: ${BUILD_NUM}" >&2
+            exit 1
+          fi
+
+          HAS_SIGNING=false
+          if [[ -n "${CERT_B64}" && -n "${CERT_PASS}" && -n "${PROFILE_B64}" ]]; then
+            HAS_SIGNING=true
+          fi
+
+          echo "version_name=${RAW_VER}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUM}" >> "$GITHUB_OUTPUT"
+          echo "has_signing=${HAS_SIGNING}" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed iOS IPA (when signing secrets are configured)
+        if: steps.ios_meta.outputs.has_signing == 'true'
+        working-directory: clients/ios/ios/App
+        env:
+          CERT_B64: ${{ secrets.IOS_CERTIFICATE_BASE64 }}
+          CERT_PASS: ${{ secrets.IOS_CERTIFICATE_PASSWORD }}
+          PROFILE_B64: ${{ secrets.IOS_PROVISION_PROFILE_BASE64 }}
+          KEYCHAIN_PASS: nightcord-ci-keychain
+          VER: ${{ steps.ios_meta.outputs.version_name }}
+          BUILD_NUM: ${{ steps.ios_meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          KEYCHAIN_PATH="${RUNNER_TEMP}/nightcord-ios.keychain-db"
+          CERT_PATH="${RUNNER_TEMP}/nightcord-ios.p12"
+          PROFILE_PATH="${RUNNER_TEMP}/nightcord.mobileprovision"
+          PLIST_PROFILE="${RUNNER_TEMP}/profile.plist"
+          EXPORT_PLIST="${RUNNER_TEMP}/ExportOptions.plist"
+          ARCHIVE_PATH="${RUNNER_TEMP}/Nightcord.xcarchive"
+          EXPORT_DIR="${RUNNER_TEMP}/ios-export"
+          DIST_DIR="${RUNNER_TEMP}/ios-dist"
+
+          printf '%s' "${CERT_B64}" | base64 --decode > "${CERT_PATH}"
+          printf '%s' "${PROFILE_B64}" | base64 --decode > "${PROFILE_PATH}"
+
+          security create-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+          security import "${CERT_PATH}" -P "${CERT_PASS}" -A -t cert -f pkcs12 -k "${KEYCHAIN_PATH}"
+          security list-keychains -d user -s "${KEYCHAIN_PATH}" $(security list-keychains -d user | tr -d '"')
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
+
+          mkdir -p "${HOME}/Library/MobileDevice/Provisioning Profiles"
+          security cms -D -i "${PROFILE_PATH}" > "${PLIST_PROFILE}"
+          PROFILE_UUID=$(/usr/libexec/PlistBuddy -c 'Print :UUID' "${PLIST_PROFILE}")
+          TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "${PLIST_PROFILE}")
+          cp "${PROFILE_PATH}" "${HOME}/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+
+          SIGNING_IDENTITY=$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/1\)|2\)/ {print $2; exit}')
+          if /usr/libexec/PlistBuddy -c 'Print :ProvisionsAllDevices' "${PLIST_PROFILE}" >/dev/null 2>&1; then
+            EXPORT_METHOD="enterprise"
+          elif /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "${PLIST_PROFILE}" >/dev/null 2>&1; then
+            EXPORT_METHOD="ad-hoc"
+          else
+            EXPORT_METHOD="app-store"
+          fi
+
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release -sdk iphoneos \
+            -archivePath "${ARCHIVE_PATH}" \
+            MARKETING_VERSION="${VER}" \
+            CURRENT_PROJECT_VERSION="${BUILD_NUM}" \
+            DEVELOPMENT_TEAM="${TEAM_ID}" \
+            CODE_SIGN_STYLE="Manual" \
+            CODE_SIGN_IDENTITY="${SIGNING_IDENTITY}" \
+            PROVISIONING_PROFILE_SPECIFIER="${PROFILE_UUID}" \
+            clean archive
+
+          cat > "${EXPORT_PLIST}" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key>
+            <string>${EXPORT_METHOD}</string>
+            <key>teamID</key>
+            <string>${TEAM_ID}</string>
+            <key>signingStyle</key>
+            <string>manual</string>
+            <key>provisioningProfiles</key>
+            <dict>
+              <key>xyz.esahhk.nightcord</key>
+              <string>${PROFILE_UUID}</string>
+            </dict>
+          </dict>
+          </plist>
+          EOF
+
+          xcodebuild -exportArchive -archivePath "${ARCHIVE_PATH}" -exportOptionsPlist "${EXPORT_PLIST}" -exportPath "${EXPORT_DIR}"
+          mkdir -p "${DIST_DIR}"
+          IPA_SRC=$(find "${EXPORT_DIR}" -maxdepth 1 -name '*.ipa' | head -n 1)
+          if [[ -z "${IPA_SRC}" ]]; then
+            echo "Expected signed IPA was not exported" >&2
+            exit 1
+          fi
+          cp "${IPA_SRC}" "${DIST_DIR}/Nightcord-v${VER}-ios.ipa"
+
+      - name: Cleanup temporary iOS signing credentials
+        if: always() && steps.ios_meta.outputs.has_signing == 'true'
+        run: |
+          rm -f "${RUNNER_TEMP}/nightcord-ios.p12" "${RUNNER_TEMP}/nightcord.mobileprovision" "${RUNNER_TEMP}/profile.plist" "${RUNNER_TEMP}/ExportOptions.plist"
+          security delete-keychain "${RUNNER_TEMP}/nightcord-ios.keychain-db" 2>/dev/null || true
+
+      - name: Build unsigned iOS IPA (fallback when Apple signing secrets are absent)
+        if: steps.ios_meta.outputs.has_signing != 'true'
+        working-directory: clients/ios/ios/App
+        env:
+          VER: ${{ steps.ios_meta.outputs.version_name }}
+          BUILD_NUM: ${{ steps.ios_meta.outputs.build_number }}
+        run: |
+          set -euo pipefail
+          DERIVED="${RUNNER_TEMP}/ios-derived"
+          STAGE="${RUNNER_TEMP}/ios-payload"
+          DIST_DIR="${RUNNER_TEMP}/ios-dist"
+
+          xcodebuild -project App.xcodeproj -scheme App -configuration Release -sdk iphoneos \
+            -derivedDataPath "${DERIVED}" \
+            MARKETING_VERSION="${VER}" \
+            CURRENT_PROJECT_VERSION="${BUILD_NUM}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            clean build
+
+          APP_DIR="${DERIVED}/Build/Products/Release-iphoneos/App.app"
+          if [[ ! -d "${APP_DIR}" ]]; then
+            echo "Expected built App.app missing at ${APP_DIR}" >&2
+            exit 1
+          fi
+
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}/Payload" "${DIST_DIR}"
+          cp -R "${APP_DIR}" "${STAGE}/Payload/App.app"
+          ditto -c -k --sequesterRsrc --keepParent "${STAGE}/Payload" "${DIST_DIR}/Nightcord-v${VER}-ios.ipa"
+
+      - name: Upload iOS Release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightcord-ios-release
+          path: ${{ runner.temp }}/ios-dist/*.ipa
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release
-    needs: [build-android, build-windows]
+    needs: [build-android, build-windows, build-linux, build-ios]
     if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
     runs-on: ubuntu-latest
     permissions:
@@ -241,6 +553,18 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           name: nightcord-windows-x64-release
+          path: release-assets
+
+      - name: Download Linux x64 Release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nightcord-linux-x64-release
+          path: release-assets
+
+      - name: Download iOS Release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: nightcord-ios-release
           path: release-assets
 
       - name: Resolve release tag
@@ -265,3 +589,5 @@ jobs:
             release-assets/*.aab
             release-assets/*.exe
             release-assets/*.msi
+            release-assets/*.tar.gz
+            release-assets/*.ipa

@@ -1,18 +1,27 @@
 package xyz.esahhk.nightcord;
 
+import android.Manifest;
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Intent;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Color;
+import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ext.SdkExtensions;
+import android.provider.MediaStore;
 import android.provider.OpenableColumns;
 import android.text.TextUtils;
 import android.util.Base64;
@@ -27,6 +36,7 @@ import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
 import android.webkit.URLUtil;
+import android.webkit.ValueCallback;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -40,6 +50,8 @@ import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
 import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
+import androidx.annotation.RequiresApi;
+import androidx.core.content.ContextCompat;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -61,10 +73,12 @@ import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Queue;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
@@ -94,6 +108,8 @@ public class MainActivity extends BridgeActivity {
     private String bridgeToken;
     private NightcordDownloadBridge downloadBridge;
     private ActivityResultLauncher<Intent> safExportLauncher;
+    private ActivityResultLauncher<Intent> fileChooserLauncher;
+    private ValueCallback<Uri[]> pendingFilePathCallback;
     private SafExportRequest activeSafExport;
 
     private FrameLayout bootOverlay;
@@ -104,13 +120,18 @@ public class MainActivity extends BridgeActivity {
     private View bootProgressFill;
     private TextView bootProgressTaskView;
     private TextView bootProgressPercentView;
+    private TextView bootUrlView;
     private ObjectAnimator indeterminateAnimator;
     private Button bootRetryButton;
+    private int lastProgressPercent = -1;
+    private final Runnable fallbackHideRunnable = this::hideBootOverlayIfReady;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        getWindow().setBackgroundDrawable(new ColorDrawable(0xFF3E365B));
 
         cleanupStaleExportTemps();
         cacheManager = new NightcordWebCacheManager(this);
@@ -136,6 +157,18 @@ public class MainActivity extends BridgeActivity {
                 pumpNextSafExport();
             }
         );
+        fileChooserLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                ValueCallback<Uri[]> callback = pendingFilePathCallback;
+                pendingFilePathCallback = null;
+                if (callback == null) {
+                    return;
+                }
+                Uri[] uris = extractPickerResultUris(result.getResultCode(), result.getData());
+                callback.onReceiveValue(uris);
+            }
+        );
 
         setupSystemBarsAndInsets();
         setupBackNavigation();
@@ -146,14 +179,25 @@ public class MainActivity extends BridgeActivity {
 
         WebView webView = this.bridge.getWebView();
         WebView.setWebContentsDebuggingEnabled(false);
+        webView.setBackgroundColor(0xFF3E365B);
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
+        webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
+        webView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            if (scrollX != 0 || scrollY != 0) {
+                v.scrollTo(0, 0);
+            }
+        });
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
         settings.setDatabaseEnabled(true);
         settings.setMediaPlaybackRequiresUserGesture(false);
+        settings.setSupportZoom(false);
+        settings.setBuiltInZoomControls(false);
+        settings.setDisplayZoomControls(false);
+        settings.setTextZoom(100);
         settings.setAllowFileAccess(false);
         settings.setAllowContentAccess(true);
         settings.setAllowFileAccessFromFileURLs(false);
@@ -182,10 +226,34 @@ public class MainActivity extends BridgeActivity {
     }
 
     @Override
+    public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (!hasFocus) {
+            return;
+        }
+        WebView webView = this.bridge != null ? this.bridge.getWebView() : null;
+        if (webView == null) {
+            return;
+        }
+        webView.scrollTo(0, 0);
+        if (isWebViewCurrentlyOnTrustedOrigin()) {
+            webView.evaluateJavascript(
+                "window.__ncRecoverSelectViewport&&window.__ncRecoverSelectViewport();",
+                null
+            );
+        }
+    }
+
+    @Override
     public void onDestroy() {
+        mainHandler.removeCallbacks(fallbackHideRunnable);
         stopIndeterminateAnimation();
         cacheExecutor.shutdownNow();
         exportExecutor.shutdownNow();
+        if (pendingFilePathCallback != null) {
+            pendingFilePathCallback.onReceiveValue(null);
+            pendingFilePathCallback = null;
+        }
         if (downloadBridge != null) {
             downloadBridge.cleanupAll();
         }
@@ -296,8 +364,13 @@ public class MainActivity extends BridgeActivity {
         bootProgressFill.setBackground(fillBg);
         bootProgressTrack.addView(
             bootProgressFill,
-            new FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT)
+            new FrameLayout.LayoutParams(dp(96), ViewGroup.LayoutParams.MATCH_PARENT)
         );
+        bootProgressTrack.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            if ((right - left) > 0 && (right - left) != (oldRight - oldLeft)) {
+                renderProgressBar(lastProgressPercent);
+            }
+        });
         bootProgressSection.addView(
             bootProgressTrack,
             new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(6))
@@ -358,17 +431,17 @@ public class MainActivity extends BridgeActivity {
         btnLp.topMargin = dp(16);
         card.addView(bootRetryButton, btnLp);
 
-        TextView urlView = new TextView(this);
-        urlView.setText(START_URL);
-        urlView.setTextColor(Color.parseColor("#A8A0B9"));
-        urlView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
-        urlView.setGravity(Gravity.CENTER);
+        bootUrlView = new TextView(this);
+        bootUrlView.setText(START_URL);
+        bootUrlView.setTextColor(Color.parseColor("#A8A0B9"));
+        bootUrlView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        bootUrlView.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT,
             ViewGroup.LayoutParams.WRAP_CONTENT
         );
         urlLp.topMargin = dp(14);
-        card.addView(urlView, urlLp);
+        card.addView(bootUrlView, urlLp);
 
         FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
             dp(344),
@@ -401,6 +474,7 @@ public class MainActivity extends BridgeActivity {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
         );
+        bootOverlay.bringToFront();
         applyBootProgressUi(
             new NightcordWebCacheManager.ProgressInfo(
                 NightcordWebCacheManager.Status.CHECKING_UPDATE,
@@ -437,9 +511,13 @@ public class MainActivity extends BridgeActivity {
         if (!syncInFlight.compareAndSet(false, true)) {
             return;
         }
+        mainHandler.removeCallbacks(fallbackHideRunnable);
         mainHandler.post(() -> {
             if (bootOverlay != null) {
+                bootOverlay.animate().cancel();
+                bootOverlay.setAlpha(1f);
                 bootOverlay.setVisibility(View.VISIBLE);
+                bootOverlay.bringToFront();
             }
             if (bootRetryButton != null) {
                 bootRetryButton.setVisibility(View.GONE);
@@ -477,22 +555,66 @@ public class MainActivity extends BridgeActivity {
             return;
         }
 
-        long delayMs = result.status == NightcordWebCacheManager.Status.USING_LOCAL_VERSION ? 120L : 550L;
-        mainHandler.postDelayed(() -> {
+        if (bootUrlView != null) {
+            bootUrlView.setText(
+                result.remoteVersion != null && !result.remoteVersion.isEmpty()
+                    ? START_URL + "  ·  v" + result.remoteVersion
+                    : START_URL
+            );
+        }
+
+        long delayMs = result.status == NightcordWebCacheManager.Status.UPDATE_COMPLETE ? 160L : 0L;
+        Runnable loadStartUrl = () -> {
             WebView webView = bridge != null ? bridge.getWebView() : null;
             if (webView == null || isFinishing() || isDestroyed()) {
                 return;
             }
             appPageLoaded.set(false);
             webView.loadUrl(START_URL);
-            mainHandler.postDelayed(this::hideBootOverlayIfReady, 1500L);
-        }, delayMs);
+            mainHandler.removeCallbacks(fallbackHideRunnable);
+            mainHandler.postDelayed(fallbackHideRunnable, 5500L);
+        };
+        if (delayMs == 0L) {
+            loadStartUrl.run();
+        } else {
+            mainHandler.postDelayed(loadStartUrl, delayMs);
+        }
+    }
+
+    private void waitForWebUiPaintedAndHide(WebView webView, int attempt) {
+        if (appPageLoaded.get() || webView == null || isFinishing() || isDestroyed()) {
+            return;
+        }
+        webView.evaluateJavascript(
+            "(function(){var r=document.getElementById('root');return !!(r&&r.childElementCount>0&&document.readyState!=='loading');})()",
+            value -> {
+                if (appPageLoaded.get() || isFinishing() || isDestroyed()) {
+                    return;
+                }
+                if ("true".equals(value)) {
+                    webView.postDelayed(this::hideBootOverlayIfReady, 50L);
+                } else if (attempt < 75) {
+                    mainHandler.postDelayed(() -> waitForWebUiPaintedAndHide(webView, attempt + 1), 60L);
+                } else {
+                    hideBootOverlayIfReady();
+                }
+            }
+        );
     }
 
     private void hideBootOverlayIfReady() {
+        mainHandler.removeCallbacks(fallbackHideRunnable);
         if (bootOverlay != null && appPageLoaded.compareAndSet(false, true)) {
             stopIndeterminateAnimation();
-            bootOverlay.setVisibility(View.GONE);
+            bootOverlay
+                .animate()
+                .alpha(0f)
+                .setDuration(140L)
+                .withEndAction(() -> {
+                    bootOverlay.setVisibility(View.GONE);
+                    bootOverlay.setAlpha(1f);
+                })
+                .start();
         }
     }
 
@@ -507,6 +629,7 @@ public class MainActivity extends BridgeActivity {
     }
 
     private void renderProgressBar(int percent) {
+        lastProgressPercent = percent;
         if (bootProgressTrack == null || bootProgressFill == null) {
             return;
         }
@@ -576,6 +699,17 @@ public class MainActivity extends BridgeActivity {
             return "保存しました: " + filename;
         }
         return "Saved: " + filename;
+    }
+
+    private String getLocalizedSavedToGalleryMessage(String filename) {
+        String lang = getLanguageCode();
+        if ("zh".equals(lang)) {
+            return "已保存到相册: " + filename;
+        }
+        if ("ja".equals(lang)) {
+            return "アルバムに保存しました: " + filename;
+        }
+        return "Saved to Gallery: " + filename;
     }
 
     private String getLocalizedSaveFailedMessage() {
@@ -970,7 +1104,6 @@ public class MainActivity extends BridgeActivity {
             if (url != null && isTrustedNightcordUri(Uri.parse(url))) {
                 injectBlobDownloadShim(view);
                 injectAndroidInputCompatShim(view);
-                mainHandler.post(MainActivity.this::hideBootOverlayIfReady);
             }
         }
 
@@ -980,7 +1113,7 @@ public class MainActivity extends BridgeActivity {
             if (url != null && isTrustedNightcordUri(Uri.parse(url))) {
                 injectBlobDownloadShim(view);
                 injectAndroidInputCompatShim(view);
-                mainHandler.post(MainActivity.this::hideBootOverlayIfReady);
+                waitForWebUiPaintedAndHide(view, 0);
             }
         }
     }
@@ -989,6 +1122,75 @@ public class MainActivity extends BridgeActivity {
 
         NightcordWebChromeClient(Bridge bridge) {
             super(bridge);
+        }
+
+        @Override
+        public boolean onShowFileChooser(
+            WebView webView,
+            ValueCallback<Uri[]> filePathCallback,
+            FileChooserParams fileChooserParams
+        ) {
+            if (filePathCallback == null) {
+                return false;
+            }
+            if (pendingFilePathCallback != null) {
+                pendingFilePathCallback.onReceiveValue(null);
+                pendingFilePathCallback = null;
+            }
+            if (!isWebViewCurrentlyOnTrustedOrigin() || fileChooserLauncher == null) {
+                filePathCallback.onReceiveValue(null);
+                return true;
+            }
+
+            boolean allowMultiple =
+                fileChooserParams != null && fileChooserParams.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE;
+            String[] rawAccepts = fileChooserParams != null ? fileChooserParams.getAcceptTypes() : null;
+            List<String> normalizedMimes = normalizeAcceptTypes(rawAccepts);
+
+            boolean hasImage = false;
+            boolean hasVideo = false;
+            boolean hasOther = false;
+            for (String mime : normalizedMimes) {
+                if (mime.startsWith("image/")) {
+                    hasImage = true;
+                } else if (mime.startsWith("video/")) {
+                    hasVideo = true;
+                } else {
+                    hasOther = true;
+                }
+            }
+            if (normalizedMimes.isEmpty()) {
+                hasOther = true;
+            }
+
+            Intent launchIntent = null;
+            if ((hasImage || hasVideo) && !hasOther) {
+                launchIntent = buildMediaGalleryPickerIntent(hasImage, hasVideo, allowMultiple);
+            } else if ((hasImage || hasVideo) && hasOther) {
+                Intent docIntent = buildDocumentPickerIntent(normalizedMimes, allowMultiple);
+                Intent galleryIntent = buildMediaGalleryPickerIntent(true, true, allowMultiple);
+                Intent chooser = Intent.createChooser(docIntent, null);
+                if (galleryIntent != null) {
+                    chooser.putExtra(Intent.EXTRA_INITIAL_INTENTS, new Intent[] { galleryIntent });
+                }
+                launchIntent = chooser;
+            } else {
+                launchIntent = buildDocumentPickerIntent(normalizedMimes, allowMultiple);
+            }
+
+            if (launchIntent == null) {
+                filePathCallback.onReceiveValue(null);
+                return true;
+            }
+
+            pendingFilePathCallback = filePathCallback;
+            try {
+                fileChooserLauncher.launch(launchIntent);
+            } catch (ActivityNotFoundException e) {
+                pendingFilePathCallback = null;
+                filePathCallback.onReceiveValue(null);
+            }
+            return true;
         }
 
         @Override
@@ -1016,9 +1218,16 @@ public class MainActivity extends BridgeActivity {
                 return;
             }
 
-            super.onPermissionRequest(
-                new FilteredPermissionRequest(request, allowed.toArray(new String[0]))
-            );
+            String[] allowedArray = allowed.toArray(new String[0]);
+            if (
+                ContextCompat.checkSelfPermission(MainActivity.this, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                request.grant(allowedArray);
+                return;
+            }
+
+            super.onPermissionRequest(new FilteredPermissionRequest(request, allowedArray));
         }
 
         @Override
@@ -1030,6 +1239,137 @@ public class MainActivity extends BridgeActivity {
                 callback.invoke(origin, false, false);
             }
         }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.R)
+    private static final class Api30Helper {
+        static boolean isPhotoPickerExtensionReady() {
+            return SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2;
+        }
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.TIRAMISU)
+    private static final class Api33PhotoPickerHelper {
+        static int getMaxPickLimit() {
+            return MediaStore.getPickImagesMaxLimit();
+        }
+    }
+
+    private boolean isPhotoPickerSupported() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            return true;
+        }
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && Api30Helper.isPhotoPickerExtensionReady();
+    }
+
+    private Intent buildMediaGalleryPickerIntent(boolean wantImage, boolean wantVideo, boolean allowMultiple) {
+        if (isPhotoPickerSupported()) {
+            Intent photoPicker = new Intent(MediaStore.ACTION_PICK_IMAGES);
+            if (wantImage && !wantVideo) {
+                photoPicker.setType("image/*");
+            } else if (!wantImage && wantVideo) {
+                photoPicker.setType("video/*");
+            }
+            if (allowMultiple && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                photoPicker.putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, Api33PhotoPickerHelper.getMaxPickLimit());
+            }
+            if (photoPicker.resolveActivity(getPackageManager()) != null) {
+                return photoPicker;
+            }
+        }
+
+        Intent galleryIntent = new Intent(Intent.ACTION_PICK);
+        if (wantImage && !wantVideo) {
+            galleryIntent.setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "image/*");
+        } else if (!wantImage && wantVideo) {
+            galleryIntent.setDataAndType(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, "video/*");
+        } else {
+            galleryIntent.setDataAndType(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, "*/*");
+            galleryIntent.putExtra(Intent.EXTRA_MIME_TYPES, new String[] { "image/*", "video/*" });
+        }
+        if (allowMultiple) {
+            galleryIntent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        if (galleryIntent.resolveActivity(getPackageManager()) != null) {
+            return galleryIntent;
+        }
+
+        List<String> fallbackMimes = new ArrayList<>();
+        if (wantImage) {
+            fallbackMimes.add("image/*");
+        }
+        if (wantVideo) {
+            fallbackMimes.add("video/*");
+        }
+        return buildDocumentPickerIntent(fallbackMimes, allowMultiple);
+    }
+
+    private Intent buildDocumentPickerIntent(List<String> mimeTypes, boolean allowMultiple) {
+        Intent intent = new Intent(Intent.ACTION_GET_CONTENT);
+        intent.addCategory(Intent.CATEGORY_OPENABLE);
+        if (allowMultiple) {
+            intent.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        }
+        if (mimeTypes == null || mimeTypes.isEmpty()) {
+            intent.setType("*/*");
+            return intent;
+        }
+        if (mimeTypes.size() == 1) {
+            intent.setType(mimeTypes.get(0));
+            return intent;
+        }
+        intent.setType("*/*");
+        intent.putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes.toArray(new String[0]));
+        return intent;
+    }
+
+    private static List<String> normalizeAcceptTypes(String[] rawAccepts) {
+        Set<String> out = new LinkedHashSet<>();
+        if (rawAccepts == null) {
+            return new ArrayList<>(out);
+        }
+        for (String item : rawAccepts) {
+            if (item == null) {
+                continue;
+            }
+            for (String token : item.split(",")) {
+                String trimmed = token.trim().toLowerCase(Locale.US);
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                if (trimmed.startsWith(".")) {
+                    String ext = trimmed.substring(1);
+                    String mapped = guessMimeTypeFromFilename("file." + ext);
+                    if (mapped != null) {
+                        out.add(mapped);
+                    }
+                } else if (trimmed.contains("/") && !"*/*".equals(trimmed)) {
+                    out.add(trimmed);
+                } else if ("*/*".equals(trimmed)) {
+                    out.add("*/*");
+                }
+            }
+        }
+        return new ArrayList<>(out);
+    }
+
+    private static Uri[] extractPickerResultUris(int resultCode, Intent data) {
+        if (resultCode != RESULT_OK || data == null) {
+            return null;
+        }
+        List<Uri> results = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null && clip.getItemCount() > 0) {
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                Uri itemUri = clip.getItemAt(i).getUri();
+                if (itemUri != null) {
+                    results.add(itemUri);
+                }
+            }
+        } else if (data.getData() != null) {
+            results.add(data.getData());
+        }
+        return results.isEmpty() ? null : results.toArray(new Uri[0]);
     }
 
     private static class FilteredPermissionRequest extends PermissionRequest {
@@ -1172,6 +1512,42 @@ public class MainActivity extends BridgeActivity {
             "window.setTimeout(function(){triggerFormSubmitOnce(el);},0);" +
             "}" +
             "},true);" +
+            "function resetDocScroll(){" +
+            "try{" +
+            "if(window.scrollX!==0||window.scrollY!==0){window.scrollTo(0,0);}" +
+            "if(document.documentElement&&(document.documentElement.scrollTop!==0||document.documentElement.scrollLeft!==0)){" +
+            "document.documentElement.scrollTop=0;document.documentElement.scrollLeft=0;" +
+            "}" +
+            "if(document.body&&(document.body.scrollTop!==0||document.body.scrollLeft!==0)){" +
+            "document.body.scrollTop=0;document.body.scrollLeft=0;" +
+            "}" +
+            "}catch(e){}" +
+            "}" +
+            "function recoverSelectViewport(){" +
+            "resetDocScroll();" +
+            "var ae=document.activeElement;" +
+            "if(ae&&ae.tagName==='SELECT'){try{ae.blur();}catch(e){}}" +
+            "ae=document.activeElement;" +
+            "var isText=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);" +
+            "if(!isText){" +
+            "try{" +
+            "document.documentElement.style.setProperty('--nc-app-height','100dvh');" +
+            "document.documentElement.style.setProperty('--nc-app-offset-top','0px');" +
+            "}catch(e){}" +
+            "}" +
+            "try{window.dispatchEvent(new Event('resize'));}catch(e){}" +
+            "}" +
+            "window.__ncRecoverSelectViewport=recoverSelectViewport;" +
+            "document.addEventListener('change',function(ev){" +
+            "if(ev.target&&ev.target.tagName==='SELECT'){window.setTimeout(recoverSelectViewport,20);}" +
+            "},true);" +
+            "document.addEventListener('blur',function(ev){" +
+            "if(ev.target&&ev.target.tagName==='SELECT'){window.setTimeout(resetDocScroll,10);}" +
+            "},true);" +
+            "window.addEventListener('scroll',function(){" +
+            "var ae=document.activeElement;" +
+            "if(!ae||ae.tagName==='SELECT'||ae===document.body||ae===document.documentElement){resetDocScroll();}" +
+            "},{passive:true});" +
             "syncAllComposers();" +
             "if(typeof MutationObserver==='function'){" +
             "var obs=new MutationObserver(function(){syncAllComposers();});" +
@@ -1263,6 +1639,84 @@ public class MainActivity extends BridgeActivity {
             "},true);" +
             "})();";
         view.evaluateJavascript(js, null);
+    }
+
+    private static boolean isGalleryMediaMime(String mimeType) {
+        if (mimeType == null) {
+            return false;
+        }
+        String lower = mimeType.toLowerCase(Locale.US);
+        if (lower.startsWith("video/")) {
+            return true;
+        }
+        return lower.startsWith("image/") && !"image/svg+xml".equals(lower);
+    }
+
+    private void exportCompletedFile(SafExportRequest request) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isGalleryMediaMime(request.mimeType)) {
+            exportExecutor.execute(() -> saveMediaToGalleryOrFallback(request));
+            return;
+        }
+        enqueueSafExport(request);
+    }
+
+    @RequiresApi(api = Build.VERSION_CODES.Q)
+    private void saveMediaToGalleryOrFallback(SafExportRequest request) {
+        ContentResolver resolver = getContentResolver();
+        boolean isVideo = request.mimeType != null && request.mimeType.toLowerCase(Locale.US).startsWith("video/");
+        Uri collection = isVideo
+            ? MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            : MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+        String relDir = (isVideo ? Environment.DIRECTORY_MOVIES : Environment.DIRECTORY_PICTURES) + File.separator + "Nightcord";
+
+        ContentValues values = new ContentValues();
+        values.put(MediaStore.MediaColumns.DISPLAY_NAME, request.filename);
+        values.put(MediaStore.MediaColumns.MIME_TYPE, request.mimeType);
+        values.put(MediaStore.MediaColumns.RELATIVE_PATH, relDir);
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+
+        Uri inserted = null;
+        try {
+            inserted = resolver.insert(collection, values);
+            if (inserted == null) {
+                throw new IOException("MediaStore insert returned null");
+            }
+            try (InputStream in = new BufferedInputStream(new FileInputStream(request.tempFile));
+                 OutputStream rawOut = resolver.openOutputStream(inserted, "w")) {
+                if (rawOut == null) {
+                    throw new IOException("Unable to open MediaStore output stream");
+                }
+                try (OutputStream out = new BufferedOutputStream(rawOut, 65536)) {
+                    byte[] buffer = new byte[65536];
+                    int read;
+                    while ((read = in.read(buffer)) != -1) {
+                        out.write(buffer, 0, read);
+                    }
+                    out.flush();
+                }
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            resolver.update(inserted, done, null, null);
+
+            String displayName = queryDisplayName(resolver, inserted, request.filename);
+            deleteFileQuietly(request.tempFile);
+            mainHandler.post(() ->
+                Toast.makeText(
+                    MainActivity.this,
+                    getLocalizedSavedToGalleryMessage(displayName),
+                    Toast.LENGTH_SHORT
+                ).show()
+            );
+        } catch (Exception e) {
+            if (inserted != null) {
+                try {
+                    resolver.delete(inserted, null, null);
+                } catch (Exception ignored) {
+                }
+            }
+            enqueueSafExport(request);
+        }
     }
 
     private void enqueueSafExport(SafExportRequest request) {
@@ -1601,7 +2055,7 @@ public class MainActivity extends BridgeActivity {
             try {
                 pending.outputStream.flush();
                 pending.outputStream.close();
-                enqueueSafExport(new SafExportRequest(pending.filename, pending.mimeType, pending.tempFile));
+                exportCompletedFile(new SafExportRequest(pending.filename, pending.mimeType, pending.tempFile));
                 return true;
             } catch (IOException e) {
                 cleanupPending(pending);

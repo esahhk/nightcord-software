@@ -42,9 +42,14 @@ public class NightcordWebCacheManager {
 
     public static final String TRUSTED_HOST = "nightcord.esahhk.xyz";
     public static final String TRUSTED_ORIGIN = "https://" + TRUSTED_HOST;
+    public static final String VERSION_MANIFEST_URL =
+        "https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json";
 
     private static final int CONNECT_TIMEOUT_MS = 5000;
     private static final int READ_TIMEOUT_MS = 15000;
+    private static final int VERSION_CONNECT_TIMEOUT_MS = 4000;
+    private static final int VERSION_READ_TIMEOUT_MS = 8000;
+    private static final int MAX_VERSION_MANIFEST_BYTES = 64 * 1024;
     private static final int MAX_ASSET_BYTES = 24 * 1024 * 1024;
     private static final String USER_AGENT = "NightcordClient/2.7.0 (Android)";
 
@@ -113,11 +118,13 @@ public class NightcordWebCacheManager {
         public final Status status;
         public final boolean canEnterApp;
         public final String versionId;
+        public final String remoteVersion;
 
-        SyncResult(Status status, boolean canEnterApp, String versionId) {
+        SyncResult(Status status, boolean canEnterApp, String versionId, String remoteVersion) {
             this.status = status;
             this.canEnterApp = canEnterApp;
             this.versionId = versionId;
+            this.remoteVersion = remoteVersion;
         }
     }
 
@@ -129,6 +136,7 @@ public class NightcordWebCacheManager {
 
     private volatile File activeVersionDir;
     private volatile String activeVersionId;
+    private volatile String activeRemoteVersion;
 
     public NightcordWebCacheManager(Context context) {
         this.appContext = context.getApplicationContext();
@@ -149,21 +157,55 @@ public class NightcordWebCacheManager {
         if (existingVersionId != null && verifyVersionDirectory(new File(versionsDir, existingVersionId))) {
             activeVersionId = existingVersionId;
             activeVersionDir = new File(versionsDir, existingVersionId);
+            activeRemoteVersion = readRemoteVersionFromDisk(existingVersionId);
         } else {
             activeVersionId = null;
             activeVersionDir = null;
+            activeRemoteVersion = null;
         }
 
         if (!isNetworkConnected()) {
             if (activeVersionDir != null) {
                 emit(callback, Status.OFFLINE_USING_CACHED, 1, 1, 100);
-                return new SyncResult(Status.OFFLINE_USING_CACHED, true, activeVersionId);
+                return new SyncResult(Status.OFFLINE_USING_CACHED, true, activeVersionId, activeRemoteVersion);
             }
             emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
-            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null);
+            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null, null);
         }
 
         emit(callback, Status.CHECKING_UPDATE, 0, 0, -1);
+
+        String resolvedRemoteVersion = null;
+        try {
+            resolvedRemoteVersion = fetchRemoteVersionManifest();
+        } catch (Exception versionError) {
+            if (activeVersionDir != null) {
+                Status fallbackStatus = isLikelyNetworkException(versionError)
+                    ? Status.OFFLINE_USING_CACHED
+                    : Status.UPDATE_FAILED_FALLBACK;
+                emit(callback, fallbackStatus, 1, 1, 100);
+                return new SyncResult(fallbackStatus, true, activeVersionId, activeRemoteVersion);
+            }
+            if (isLikelyNetworkException(versionError)) {
+                emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
+                return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null, null);
+            }
+            resolvedRemoteVersion = null;
+        }
+
+        if (
+            activeVersionDir != null &&
+            activeVersionId != null &&
+            resolvedRemoteVersion != null &&
+            resolvedRemoteVersion.equals(activeRemoteVersion)
+        ) {
+            try {
+                writeCurrentPointer(activeVersionId, resolvedRemoteVersion);
+            } catch (Exception ignored) {
+            }
+            emit(callback, Status.USING_LOCAL_VERSION, 1, 1, 100);
+            return new SyncResult(Status.USING_LOCAL_VERSION, true, activeVersionId, resolvedRemoteVersion);
+        }
 
         File stageSubdir = null;
         try {
@@ -239,10 +281,15 @@ public class NightcordWebCacheManager {
             }
 
             String newVersionId = computeVersionId(indexSha, sortedHashes);
+            String effectiveRemoteVersion = resolvedRemoteVersion != null ? resolvedRemoteVersion : activeRemoteVersion;
             if (activeVersionId != null && activeVersionId.equals(newVersionId) && verifyVersionDirectory(activeVersionDir)) {
-                writeCurrentPointer(newVersionId);
+                if (resolvedRemoteVersion != null) {
+                    updateManifestRemoteVersion(activeVersionDir, resolvedRemoteVersion);
+                }
+                writeCurrentPointer(newVersionId, effectiveRemoteVersion);
+                activeRemoteVersion = effectiveRemoteVersion;
                 emit(callback, Status.USING_LOCAL_VERSION, totalAssets, totalAssets, 100);
-                return new SyncResult(Status.USING_LOCAL_VERSION, true, newVersionId);
+                return new SyncResult(Status.USING_LOCAL_VERSION, true, newVersionId, effectiveRemoteVersion);
             }
 
             stageSubdir = new File(stagingDir, newVersionId + "-" + System.currentTimeMillis());
@@ -277,6 +324,9 @@ public class NightcordWebCacheManager {
             }
             JSONObject manifest = new JSONObject();
             manifest.put("versionId", newVersionId);
+            if (resolvedRemoteVersion != null) {
+                manifest.put("remoteVersion", resolvedRemoteVersion);
+            }
             manifest.put("origin", TRUSTED_ORIGIN);
             manifest.put("createdAt", System.currentTimeMillis());
             manifest.put("files", filesJson);
@@ -297,14 +347,15 @@ public class NightcordWebCacheManager {
                 throw new IOException("Newly promoted bundle failed SHA-256 verification");
             }
 
-            writeCurrentPointer(newVersionId);
+            writeCurrentPointer(newVersionId, resolvedRemoteVersion);
             activeVersionId = newVersionId;
             activeVersionDir = finalVersionDir;
+            activeRemoteVersion = resolvedRemoteVersion;
 
             pruneOldVersions(newVersionId);
 
             emit(callback, Status.UPDATE_COMPLETE, totalAssets, totalAssets, 100);
-            return new SyncResult(Status.UPDATE_COMPLETE, true, newVersionId);
+            return new SyncResult(Status.UPDATE_COMPLETE, true, newVersionId, resolvedRemoteVersion);
         } catch (Exception e) {
             if (stageSubdir != null) {
                 deleteRecursively(stageSubdir);
@@ -314,10 +365,10 @@ public class NightcordWebCacheManager {
                     ? Status.OFFLINE_USING_CACHED
                     : Status.UPDATE_FAILED_FALLBACK;
                 emit(callback, fallbackStatus, 1, 1, 100);
-                return new SyncResult(fallbackStatus, true, activeVersionId);
+                return new SyncResult(fallbackStatus, true, activeVersionId, activeRemoteVersion);
             }
             emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
-            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null);
+            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null, null);
         }
     }
 
@@ -401,6 +452,82 @@ public class NightcordWebCacheManager {
         }
         NetworkCapabilities caps = cm.getNetworkCapabilities(active);
         return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
+    private String fetchRemoteVersionManifest() throws IOException, JSONException {
+        URL currentUrl = new URL(VERSION_MANIFEST_URL);
+        for (int hop = 0; hop < 3; hop++) {
+            HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(VERSION_CONNECT_TIMEOUT_MS);
+            conn.setReadTimeout(VERSION_READ_TIMEOUT_MS);
+            conn.setInstanceFollowRedirects(false);
+            conn.setUseCaches(false);
+            conn.setRequestProperty("User-Agent", USER_AGENT);
+            conn.setRequestProperty("Cache-Control", "no-cache");
+            conn.setRequestProperty("Accept", "application/json");
+            try {
+                int code = conn.getResponseCode();
+                if (code == 301 || code == 302 || code == 307 || code == 308) {
+                    String loc = conn.getHeaderField("Location");
+                    if (loc == null || loc.trim().isEmpty()) {
+                        throw new IOException("Redirect without Location fetching version.json");
+                    }
+                    URL nextUrl = new URL(currentUrl, loc);
+                    String host = nextUrl.getHost() != null ? nextUrl.getHost().toLowerCase(Locale.US) : "";
+                    if (
+                        !"https".equalsIgnoreCase(nextUrl.getProtocol()) ||
+                        (!"raw.githubusercontent.com".equals(host) && !"github.com".equals(host))
+                    ) {
+                        throw new IOException("Rejected untrusted redirect host for version.json: " + host);
+                    }
+                    currentUrl = nextUrl;
+                    continue;
+                }
+                if (code != HttpURLConnection.HTTP_OK) {
+                    throw new IOException("HTTP " + code + " fetching version.json");
+                }
+                InputStream raw = conn.getInputStream();
+                if ("gzip".equalsIgnoreCase(conn.getContentEncoding()) && !(raw instanceof GZIPInputStream)) {
+                    raw = new GZIPInputStream(raw);
+                }
+                try (InputStream in = new BufferedInputStream(raw); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                    byte[] buf = new byte[4096];
+                    int total = 0;
+                    int n;
+                    while ((n = in.read(buf)) != -1) {
+                        total += n;
+                        if (total > MAX_VERSION_MANIFEST_BYTES) {
+                            throw new IOException("version.json exceeds size cap");
+                        }
+                        out.write(buf, 0, n);
+                    }
+                    return parseRemoteVersionJson(out.toByteArray());
+                }
+            } finally {
+                conn.disconnect();
+            }
+        }
+        throw new IOException("Too many redirects fetching version.json");
+    }
+
+    private static String parseRemoteVersionJson(byte[] bytes) throws IOException, JSONException {
+        if (bytes == null || bytes.length == 0) {
+            throw new IOException("Empty version.json response");
+        }
+        String text = new String(bytes, StandardCharsets.UTF_8);
+        JSONObject obj = new JSONObject(text);
+        String ver = obj.optString("version", "").trim();
+        if (ver.isEmpty() || ver.length() > 64 || hasUnsafeSegments(ver) || ver.contains("/")) {
+            throw new IOException("Invalid version field in version.json");
+        }
+        for (int i = 0; i < ver.length(); i++) {
+            char c = ver.charAt(i);
+            if (c <= 0x20 || c >= 0x7F) {
+                throw new IOException("Invalid character in version.json version field");
+            }
+        }
+        return ver;
     }
 
     private byte[] fetchRemoteAsset(String assetPath) throws IOException {
@@ -591,6 +718,57 @@ public class NightcordWebCacheManager {
         }
     }
 
+    private String readRemoteVersionFromDisk(String versionId) {
+        if (currentPointerFile.isFile()) {
+            try {
+                JSONObject json = new JSONObject(readTextFile(currentPointerFile));
+                String rv = json.optString("remoteVersion", "").trim();
+                if (!rv.isEmpty()) {
+                    return rv;
+                }
+            } catch (IOException | JSONException ignored) {
+            }
+        }
+        if (versionId != null && !versionId.isEmpty()) {
+            File manifestFile = new File(new File(versionsDir, versionId), "manifest.json");
+            if (manifestFile.isFile()) {
+                try {
+                    JSONObject manifest = new JSONObject(readTextFile(manifestFile));
+                    String rv = manifest.optString("remoteVersion", "").trim();
+                    if (!rv.isEmpty()) {
+                        return rv;
+                    }
+                } catch (IOException | JSONException ignored) {
+                }
+            }
+        }
+        return null;
+    }
+
+    private void updateManifestRemoteVersion(File versionDir, String remoteVersion) {
+        if (versionDir == null || remoteVersion == null || remoteVersion.isEmpty()) {
+            return;
+        }
+        File manifestFile = new File(versionDir, "manifest.json");
+        if (!manifestFile.isFile()) {
+            return;
+        }
+        try {
+            JSONObject manifest = new JSONObject(readTextFile(manifestFile));
+            if (remoteVersion.equals(manifest.optString("remoteVersion", "").trim())) {
+                return;
+            }
+            manifest.put("remoteVersion", remoteVersion);
+            File tmp = new File(versionDir, "manifest.json.tmp-" + System.currentTimeMillis());
+            writeBytes(tmp, manifest.toString(2).getBytes(StandardCharsets.UTF_8));
+            if (!tmp.renameTo(manifestFile)) {
+                //noinspection ResultOfMethodCallIgnored
+                tmp.delete();
+            }
+        } catch (IOException | JSONException ignored) {
+        }
+    }
+
     private boolean verifyVersionDirectory(File versionDir) {
         if (versionDir == null || !versionDir.isDirectory()) {
             return false;
@@ -627,9 +805,12 @@ public class NightcordWebCacheManager {
         }
     }
 
-    private void writeCurrentPointer(String versionId) throws IOException, JSONException {
+    private void writeCurrentPointer(String versionId, String remoteVersion) throws IOException, JSONException {
         JSONObject json = new JSONObject();
         json.put("activeVersionId", versionId);
+        if (remoteVersion != null && !remoteVersion.isEmpty()) {
+            json.put("remoteVersion", remoteVersion);
+        }
         json.put("updatedAt", System.currentTimeMillis());
         File tmp = new File(cacheRootDir, "current.json.tmp-" + System.currentTimeMillis());
         writeBytes(tmp, json.toString(2).getBytes(StandardCharsets.UTF_8));
@@ -773,10 +954,18 @@ public class NightcordWebCacheManager {
         if (lower.endsWith(".png")) return "image/png";
         if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
         if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
         if (lower.endsWith(".ico")) return "image/x-icon";
         if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".txt")) return "text/plain";
         if (lower.endsWith(".woff2")) return "font/woff2";
         if (lower.endsWith(".woff")) return "font/woff";
+        if (lower.endsWith(".ttf")) return "font/ttf";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".ogg")) return "audio/ogg";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".wasm")) return "application/wasm";
         return "application/octet-stream";
     }
 }

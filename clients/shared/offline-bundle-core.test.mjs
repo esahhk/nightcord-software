@@ -5,14 +5,16 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   CORE_NIGHTCORD_PATHS,
+  VERSION_MANIFEST_URL,
   VersionedBundleStore,
   extractAssetsFromCode,
   extractAssetsFromHtml,
   normalizeSameOriginPath,
+  parseRemoteVersionManifest,
   safeResolveInVersionDir,
 } from './offline-bundle-core.mjs';
 
-function makeMockSite({ jsName = '/assets/index-111.js', cssName = '/assets/index-111.css', failPath = null, corruptPath = null } = {}) {
+function makeMockSite({ jsName = '/assets/index-111.js', cssName = '/assets/index-111.css', failPath = null, corruptPath = null, onRequest = null } = {}) {
   const files = new Map([
     [
       '/',
@@ -34,6 +36,7 @@ function makeMockSite({ jsName = '/assets/index-111.js', cssName = '/assets/inde
   }
 
   return async (reqPath) => {
+    if (onRequest) onRequest(reqPath);
     if (failPath && reqPath === failPath) {
       throw new Error(`Simulated download failure on ${reqPath}`);
     }
@@ -58,6 +61,15 @@ test('normalizeSameOriginPath enforces strict nightcord origin and excludes /api
   assert.equal(normalizeSameOriginPath('https://nightcord.esahhk.xyz/api/count'), null);
   assert.equal(normalizeSameOriginPath('/assets/../../etc/passwd'), null);
   assert.equal(normalizeSameOriginPath('javascript:alert(1)'), null);
+});
+
+test('parseRemoteVersionManifest validates GitHub version.json strictly', () => {
+  assert.equal(VERSION_MANIFEST_URL, 'https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json');
+  assert.equal(parseRemoteVersionManifest(Buffer.from('{"version":"2.7.1"}')), '2.7.1');
+  assert.equal(parseRemoteVersionManifest('{"version":" 2.8.0-beta.1 "}'), '2.8.0-beta.1');
+  assert.throws(() => parseRemoteVersionManifest('{"version":""}'));
+  assert.throws(() => parseRemoteVersionManifest('{"version":"../2.7.1"}'));
+  assert.throws(() => parseRemoteVersionManifest('<html>not json</html>'));
 });
 
 test('extractAssetsFromHtml & extractAssetsFromCode discover script, css, and avatar assets', () => {
@@ -140,6 +152,79 @@ test('VersionedBundleStore blocks first-boot offline and commits complete verifi
     assert.notEqual(updatedB.activeVersionId, versionA);
     const versionDirs = await fs.readdir(store.versionsDir);
     assert.deepEqual(versionDirs, [updatedB.activeVersionId]);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('VersionedBundleStore checks GitHub version.json first and skips site requests when matching', async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'nc-ver-first-'));
+  try {
+    const store = new VersionedBundleStore(tmpDir);
+
+    // 1. First boot with version 2.7.1 -> fetches site & stores remoteVersion 2.7.1
+    let siteRequests = 0;
+    const firstBoot = await store.syncWithFetcher(
+      makeMockSite({ onRequest: () => { siteRequests += 1; } }),
+      { fetchVersionManifest: async () => Buffer.from('{"version":"2.7.1"}') },
+    );
+    assert.equal(firstBoot.status, 'updated');
+    assert.equal(firstBoot.remoteVersion, '2.7.1');
+    assert.ok(siteRequests > 0);
+    assert.equal((await store.readCurrentPointer())?.remoteVersion, '2.7.1');
+
+    // 2. Subsequent boot with same version 2.7.1 -> ZERO site requests!
+    let siteRequestsWhenMatching = 0;
+    const matchedBoot = await store.syncWithFetcher(
+      makeMockSite({ onRequest: () => { siteRequestsWhenMatching += 1; } }),
+      { fetchVersionManifest: async () => Buffer.from('{"version":"2.7.1"}') },
+    );
+    assert.equal(matchedBoot.status, 'up_to_date');
+    assert.equal(matchedBoot.canEnterApp, true);
+    assert.equal(matchedBoot.remoteVersion, '2.7.1');
+    assert.equal(matchedBoot.skippedSiteRequests, true);
+    assert.equal(siteRequestsWhenMatching, 0);
+
+    // 3. New version 2.7.2 whose download fails -> MUST preserve old remoteVersion 2.7.1
+    const failedBump = await store.syncWithFetcher(
+      makeMockSite({ jsName: '/assets/index-272.js', failPath: '/assets/index-272.js' }),
+      { fetchVersionManifest: async () => Buffer.from('{"version":"2.7.2"}') },
+    );
+    assert.equal(failedBump.status, 'update_failed_fallback');
+    assert.equal(failedBump.remoteVersion, '2.7.1');
+    assert.equal((await store.readCurrentPointer())?.remoteVersion, '2.7.1');
+
+    // 4. Retry 2.7.2 succeeds -> promotes & stores 2.7.2, next launch skips again
+    const succeededBump = await store.syncWithFetcher(
+      makeMockSite({ jsName: '/assets/index-272.js', cssName: '/assets/index-272.css' }),
+      { fetchVersionManifest: async () => Buffer.from('{"version":"2.7.2"}') },
+    );
+    assert.equal(succeededBump.status, 'updated');
+    assert.equal(succeededBump.remoteVersion, '2.7.2');
+
+    let siteRequestsAfterUpdate = 0;
+    const matchedAfterUpdate = await store.syncWithFetcher(
+      makeMockSite({ onRequest: () => { siteRequestsAfterUpdate += 1; } }),
+      { fetchVersionManifest: async () => Buffer.from('{"version":"2.7.2"}') },
+    );
+    assert.equal(matchedAfterUpdate.status, 'up_to_date');
+    assert.equal(matchedAfterUpdate.skippedSiteRequests, true);
+    assert.equal(siteRequestsAfterUpdate, 0);
+
+    // 5. Offline version.json fetch -> enters cached version without requesting site
+    const offlineFallback = await store.syncWithFetcher(
+      makeMockSite({ onRequest: () => { throw new Error('Should not request site while offline'); } }),
+      {
+        fetchVersionManifest: async () => {
+          const err = new Error('Offline');
+          err.isOffline = true;
+          throw err;
+        },
+      },
+    );
+    assert.equal(offlineFallback.status, 'offline_cached');
+    assert.equal(offlineFallback.canEnterApp, true);
+    assert.equal(offlineFallback.remoteVersion, '2.7.2');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }

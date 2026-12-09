@@ -1,0 +1,21 @@
+{
+  "name": "nightcord-ios-client",
+  "version": "2.7.0",
+  "private": true,
+  "description": "Capacitor iOS wrapper for Nightcord",
+  "scripts": {
+    "sync": "cap sync ios",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/core": "^8.3.8",
+    "@capacitor/ios": "^8.3.8",
+    "@capacitor/splash-screen": "^8.0.2",
+    "@capacitor/status-bar": "^8.0.4"
+  },
+  "devDependencies": {
+    "@capacitor/cli": "^8.3.8",
+    "typescript": "^5.8.3"
+  }
+}
