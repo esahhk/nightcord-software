@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
+    <shortcut
+        android:shortcutId="nightcord_diagnostics"
+        android:enabled="true"
+        android:icon="@mipmap/ic_launcher"
+        android:shortcutShortLabel="@string/shortcut_diagnostics_short"
+        android:shortcutLongLabel="@string/shortcut_diagnostics_long">
+        <intent
+            android:action="xyz.esahhk.nightcord.OPEN_DIAGNOSTICS"
+            android:targetPackage="xyz.esahhk.nightcord"
+            android:targetClass="xyz.esahhk.nightcord.MainActivity" />
+    </shortcut>
+</shortcuts>

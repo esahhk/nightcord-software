@@ -1,12 +1,14 @@
 package xyz.esahhk.nightcord;
 
 import android.content.Context;
+import android.content.res.AssetManager;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.Uri;
 import android.webkit.WebResourceResponse;
 import java.io.BufferedInputStream;
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
@@ -15,14 +17,17 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.SocketTimeoutException;
+import java.net.URI;
 import java.net.URL;
 import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
@@ -35,6 +40,7 @@ import java.util.TreeMap;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.zip.GZIPInputStream;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
@@ -44,14 +50,24 @@ public class NightcordWebCacheManager {
     public static final String TRUSTED_ORIGIN = "https://" + TRUSTED_HOST;
     public static final String VERSION_MANIFEST_URL =
         "https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json";
+    public static final String BUILTIN_ASSET_ROOT = "nightcord-builtin";
+    public static final String BUILTIN_DIST_ROOT = BUILTIN_ASSET_ROOT + "/dist";
+    public static final String BUILTIN_META_PATH = BUILTIN_ASSET_ROOT + "/builtin-meta.json";
 
-    private static final int CONNECT_TIMEOUT_MS = 5000;
-    private static final int READ_TIMEOUT_MS = 15000;
-    private static final int VERSION_CONNECT_TIMEOUT_MS = 4000;
-    private static final int VERSION_READ_TIMEOUT_MS = 8000;
+    public static final String SOURCE_ONLINE_CACHE = "online_cache";
+    public static final String SOURCE_APK_BUILTIN = "apk_builtin";
+    public static final String SOURCE_HISTORICAL_CACHE = "historical_cache";
+    public static final String SOURCE_NONE = "none";
+
+    private static final int MAX_HISTORICAL_VERSIONS = 1;
+    private static final int CONNECT_TIMEOUT_MS = 6000;
+    private static final int READ_TIMEOUT_MS = 18000;
+    private static final int VERSION_CONNECT_TIMEOUT_MS = 4500;
+    private static final int VERSION_READ_TIMEOUT_MS = 8500;
     private static final int MAX_VERSION_MANIFEST_BYTES = 64 * 1024;
     private static final int MAX_ASSET_BYTES = 24 * 1024 * 1024;
     private static final String USER_AGENT = "NightcordClient/2.7.0 (Android)";
+    private static final SecureRandom NONCE_RANDOM = new SecureRandom();
 
     private static final String[] CORE_PATHS = new String[] {
         "/favicon.svg",
@@ -63,7 +79,7 @@ public class NightcordWebCacheManager {
     };
 
     private static final Pattern HTML_ATTR_PATTERN = Pattern.compile(
-        "\\b(?:src|href|content)\\s*=\\s*[\"']([^\"']+)[\"']",
+        "\\b(?:src|href|content|poster)\\s*=\\s*[\"']([^\"']+)[\"']",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern SCRIPT_TAG_PATTERN = Pattern.compile(
@@ -71,17 +87,17 @@ public class NightcordWebCacheManager {
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern ASSETS_LITERAL_PATTERN = Pattern.compile(
-        "[\"'`](/assets/[A-Za-z0-9_./-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf|json))[\"'`]"
+        "[\"'`](/(?:assets|src/assets)/[A-Za-z0-9_./-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|mp3|wav|ogg|mp4|webm|wasm))[\"'`]"
     );
     private static final Pattern REL_CHUNK_PATTERN = Pattern.compile(
-        "[\"'`](\\./[A-Za-z0-9_.-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf))[\"'`]"
+        "[\"'`](\\.\\.?/[A-Za-z0-9_./-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|mp3|wav|ogg|mp4|webm|wasm))[\"'`]"
     );
     private static final Pattern CSS_URL_PATTERN = Pattern.compile(
         "url\\(\\s*[\"']?([^)\"']+)[\"']?\\s*\\)",
         Pattern.CASE_INSENSITIVE
     );
     private static final Pattern STATIC_EXT_PATTERN = Pattern.compile(
-        "\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|json|txt)$",
+        "\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|txt|mp3|wav|ogg|mp4|webm|wasm)$",
         Pattern.CASE_INSENSITIVE
     );
 
@@ -92,6 +108,7 @@ public class NightcordWebCacheManager {
         UPDATE_COMPLETE,
         USING_LOCAL_VERSION,
         OFFLINE_USING_CACHED,
+        OFFLINE_USING_BUILTIN,
         FIRST_BOOT_OFFLINE,
         UPDATE_FAILED_FALLBACK,
     }
@@ -114,17 +131,70 @@ public class NightcordWebCacheManager {
         void onProgress(ProgressInfo progress);
     }
 
+    public static final class BuiltinMeta {
+        public final String webVersion;
+        public final String commitSha;
+        public final String buildTime;
+        public final int fileCount;
+        public final Map<String, String> files;
+
+        public BuiltinMeta(
+            String webVersion,
+            String commitSha,
+            String buildTime,
+            int fileCount,
+            Map<String, String> files
+        ) {
+            this.webVersion = webVersion;
+            this.commitSha = commitSha;
+            this.buildTime = buildTime;
+            this.fileCount = fileCount;
+            this.files = files;
+        }
+    }
+
+    public interface BuiltinProvider {
+        boolean isAvailable();
+        InputStream openAsset(String assetRelativePath) throws IOException;
+        byte[] readAllBytes(String assetRelativePath) throws IOException;
+    }
+
+    public interface RemoteTransport {
+        byte[] fetchUrlBytes(String url, Map<String, String> headers, int connectTimeoutMs, int readTimeoutMs)
+            throws IOException;
+    }
+
     public static final class SyncResult {
         public final Status status;
         public final boolean canEnterApp;
         public final String versionId;
         public final String remoteVersion;
+        public final String resourceSource;
+        public final String commitSha;
+        public final String buildTime;
+        public final String errorId;
+        public final String errorSummary;
 
-        SyncResult(Status status, boolean canEnterApp, String versionId, String remoteVersion) {
+        SyncResult(
+            Status status,
+            boolean canEnterApp,
+            String versionId,
+            String remoteVersion,
+            String resourceSource,
+            String commitSha,
+            String buildTime,
+            String errorId,
+            String errorSummary
+        ) {
             this.status = status;
             this.canEnterApp = canEnterApp;
             this.versionId = versionId;
             this.remoteVersion = remoteVersion;
+            this.resourceSource = resourceSource;
+            this.commitSha = commitSha;
+            this.buildTime = buildTime;
+            this.errorId = errorId;
+            this.errorSummary = errorSummary;
         }
     }
 
@@ -133,10 +203,18 @@ public class NightcordWebCacheManager {
     private final File stagingDir;
     private final File versionsDir;
     private final File currentPointerFile;
+    private final BuiltinProvider builtinProvider;
+    private final RemoteTransport transport;
+    private final NightcordDiagnostics diagnostics;
+    private final boolean networkStatusOverride;
+    private final Boolean forcedNetworkConnected;
 
     private volatile File activeVersionDir;
     private volatile String activeVersionId;
     private volatile String activeRemoteVersion;
+    private volatile String activeResourceSource = SOURCE_NONE;
+    private volatile BuiltinMeta verifiedBuiltinMeta;
+    private volatile boolean builtinChecked = false;
 
     public NightcordWebCacheManager(Context context) {
         this.appContext = context.getApplicationContext();
@@ -144,58 +222,179 @@ public class NightcordWebCacheManager {
         this.stagingDir = new File(this.cacheRootDir, "staging");
         this.versionsDir = new File(this.cacheRootDir, "versions");
         this.currentPointerFile = new File(this.cacheRootDir, "current.json");
+        this.builtinProvider = new AssetManagerBuiltinProvider(this.appContext.getAssets());
+        this.transport = new HttpRemoteTransport();
+        this.diagnostics = NightcordDiagnostics.getInstance(this.appContext);
+        this.networkStatusOverride = false;
+        this.forcedNetworkConnected = null;
+    }
+
+    public NightcordWebCacheManager(
+        File cacheRootDir,
+        BuiltinProvider builtinProvider,
+        RemoteTransport transport,
+        NightcordDiagnostics diagnostics,
+        Boolean forcedNetworkConnected
+    ) {
+        this.appContext = null;
+        this.cacheRootDir = cacheRootDir;
+        this.stagingDir = new File(cacheRootDir, "staging");
+        this.versionsDir = new File(cacheRootDir, "versions");
+        this.currentPointerFile = new File(cacheRootDir, "current.json");
+        this.builtinProvider = builtinProvider;
+        this.transport = transport != null ? transport : new HttpRemoteTransport();
+        this.diagnostics = diagnostics;
+        this.networkStatusOverride = forcedNetworkConnected != null;
+        this.forcedNetworkConnected = forcedNetworkConnected;
     }
 
     public boolean hasVerifiedLocalVersion() {
+        if (SOURCE_APK_BUILTIN.equals(activeResourceSource)) {
+            return verifiedBuiltinMeta != null;
+        }
         return activeVersionDir != null && activeVersionId != null;
     }
 
-    public SyncResult prepareOnLaunch(StatusCallback callback) {
-        ensureDirectories();
+    public String getActiveResourceSource() {
+        return activeResourceSource;
+    }
 
-        String existingVersionId = readActiveVersionFromDisk();
-        if (existingVersionId != null && verifyVersionDirectory(new File(versionsDir, existingVersionId))) {
-            activeVersionId = existingVersionId;
-            activeVersionDir = new File(versionsDir, existingVersionId);
-            activeRemoteVersion = readRemoteVersionFromDisk(existingVersionId);
-        } else {
-            activeVersionId = null;
-            activeVersionDir = null;
-            activeRemoteVersion = null;
+    public String getActiveVersionId() {
+        return activeVersionId;
+    }
+
+    public String getActiveWebVersion() {
+        if (SOURCE_APK_BUILTIN.equals(activeResourceSource) && verifiedBuiltinMeta != null) {
+            return verifiedBuiltinMeta.webVersion;
         }
+        return activeRemoteVersion != null ? activeRemoteVersion : "unknown";
+    }
+
+    public String getActiveCommitSha() {
+        if (SOURCE_APK_BUILTIN.equals(activeResourceSource) && verifiedBuiltinMeta != null) {
+            return verifiedBuiltinMeta.commitSha;
+        }
+        return "";
+    }
+
+    public BuiltinMeta getVerifiedBuiltinMeta() {
+        ensureBuiltinChecked();
+        return verifiedBuiltinMeta;
+    }
+
+    public synchronized SyncResult prepareOnLaunch(StatusCallback callback) {
+        ensureDirectories();
+        logRun(NightcordDiagnostics.SEV_INFO, "boot", "开始检查本地离线资源与 APK 内置快照");
+
+        ensureBuiltinChecked();
+        boolean hasBootableTier1OrTier3 = restoreBestVerifiedDiskVersion();
 
         if (!isNetworkConnected()) {
-            if (activeVersionDir != null) {
+            if (hasBootableTier1OrTier3) {
+                publishDiagnosticsSnapshot();
+                logRun(
+                    NightcordDiagnostics.SEV_INFO,
+                    "offline_boot",
+                    "当前离线，命中已校验本地缓存版本: " + getActiveWebVersion() + " (" + activeResourceSource + ")"
+                );
                 emit(callback, Status.OFFLINE_USING_CACHED, 1, 1, 100);
-                return new SyncResult(Status.OFFLINE_USING_CACHED, true, activeVersionId, activeRemoteVersion);
+                return buildSyncResult(Status.OFFLINE_USING_CACHED, true, null, null);
             }
+            if (verifiedBuiltinMeta != null) {
+                activateBuiltinTier();
+                logRun(
+                    NightcordDiagnostics.SEV_INFO,
+                    "offline_boot",
+                    "当前离线且无在线缓存，自动降级使用 APK 内置网页 v" + verifiedBuiltinMeta.webVersion
+                );
+                emit(callback, Status.OFFLINE_USING_BUILTIN, 1, 1, 100);
+                return buildSyncResult(Status.OFFLINE_USING_BUILTIN, true, null, null);
+            }
+            String errId = recordDiagnosticError(
+                "FIRST_BOOT_OFFLINE_NO_BUILTIN",
+                NightcordDiagnostics.SEV_ERROR,
+                "WebCache",
+                "首次启动离线且内置网页快照不可用",
+                "设备无网络连接，且未检测到有效本地缓存或可验证的 APK 内置网页资源。",
+                null,
+                VERSION_MANIFEST_URL,
+                0
+            );
             emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
-            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null, null);
+            return new SyncResult(
+                Status.FIRST_BOOT_OFFLINE,
+                false,
+                null,
+                null,
+                SOURCE_NONE,
+                "",
+                "",
+                errId,
+                "离线且无可用内置或缓存资源"
+            );
         }
 
         emit(callback, Status.CHECKING_UPDATE, 0, 0, -1);
+        logRun(NightcordDiagnostics.SEV_INFO, "version_check", "开始请求远端版本清单 version.json");
 
         String resolvedRemoteVersion = null;
         try {
             resolvedRemoteVersion = fetchRemoteVersionManifest();
+            logRun(NightcordDiagnostics.SEV_INFO, "version_check", "版本检测成功，远端版本: v" + resolvedRemoteVersion);
         } catch (Exception versionError) {
-            if (activeVersionDir != null) {
+            String errId = recordDiagnosticError(
+                "VERSION_CHECK_FAILED",
+                NightcordDiagnostics.SEV_WARN,
+                "VersionUpdater",
+                "远端版本检测失败",
+                "获取或解析 GitHub version.json 失败: " + versionError.getMessage(),
+                versionError,
+                VERSION_MANIFEST_URL,
+                extractHttpStatus(versionError)
+            );
+            logRun(NightcordDiagnostics.SEV_WARN, "version_check", "检测失败: " + versionError.getMessage());
+
+            if (hasBootableTier1OrTier3) {
                 Status fallbackStatus = isLikelyNetworkException(versionError)
                     ? Status.OFFLINE_USING_CACHED
                     : Status.UPDATE_FAILED_FALLBACK;
+                publishDiagnosticsSnapshot();
                 emit(callback, fallbackStatus, 1, 1, 100);
-                return new SyncResult(fallbackStatus, true, activeVersionId, activeRemoteVersion);
+                return buildSyncResult(fallbackStatus, true, errId, versionError.getMessage());
+            }
+            if (verifiedBuiltinMeta != null) {
+                activateBuiltinTier();
+                Status fallbackStatus = isLikelyNetworkException(versionError)
+                    ? Status.OFFLINE_USING_BUILTIN
+                    : Status.UPDATE_FAILED_FALLBACK;
+                logRun(
+                    NightcordDiagnostics.SEV_WARN,
+                    "fallback",
+                    "版本检测失败且无在线缓存，回退至 APK 内置网页 v" + verifiedBuiltinMeta.webVersion
+                );
+                emit(callback, fallbackStatus, 1, 1, 100);
+                return buildSyncResult(fallbackStatus, true, errId, versionError.getMessage());
             }
             if (isLikelyNetworkException(versionError)) {
                 emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
-                return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null, null);
+                return new SyncResult(
+                    Status.FIRST_BOOT_OFFLINE,
+                    false,
+                    null,
+                    null,
+                    SOURCE_NONE,
+                    "",
+                    "",
+                    errId,
+                    versionError.getMessage()
+                );
             }
             resolvedRemoteVersion = null;
         }
 
+        // Tier 1 / Tier 3 already matches remote version -> zero site requests
         if (
-            activeVersionDir != null &&
-            activeVersionId != null &&
+            hasBootableTier1OrTier3 &&
             resolvedRemoteVersion != null &&
             resolvedRemoteVersion.equals(activeRemoteVersion)
         ) {
@@ -203,12 +402,43 @@ public class NightcordWebCacheManager {
                 writeCurrentPointer(activeVersionId, resolvedRemoteVersion);
             } catch (Exception ignored) {
             }
+            publishDiagnosticsSnapshot();
+            logRun(NightcordDiagnostics.SEV_INFO, "version_check", "当前已经是最新版本 (本地缓存 v" + resolvedRemoteVersion + ")，零站点请求直接启动");
             emit(callback, Status.USING_LOCAL_VERSION, 1, 1, 100);
-            return new SyncResult(Status.USING_LOCAL_VERSION, true, activeVersionId, resolvedRemoteVersion);
+            return buildSyncResult(Status.USING_LOCAL_VERSION, true, null, null);
+        }
+
+        // First boot (no online cache yet) and APK built-in already matches remote version -> instant verified start without redundant download
+        if (
+            !hasBootableTier1OrTier3 &&
+            verifiedBuiltinMeta != null &&
+            resolvedRemoteVersion != null &&
+            resolvedRemoteVersion.equals(verifiedBuiltinMeta.webVersion)
+        ) {
+            activateBuiltinTier();
+            logRun(
+                NightcordDiagnostics.SEV_INFO,
+                "version_check",
+                "当前已经是最新版本 (APK 内置网页 v" + verifiedBuiltinMeta.webVersion + ")，无需重复下载"
+            );
+            emit(callback, Status.USING_LOCAL_VERSION, 1, 1, 100);
+            return buildSyncResult(Status.USING_LOCAL_VERSION, true, null, null);
+        }
+
+        if (resolvedRemoteVersion != null) {
+            logRun(
+                NightcordDiagnostics.SEV_INFO,
+                "update",
+                "发现新版本 v" + resolvedRemoteVersion + " (当前本地: " +
+                (hasBootableTier1OrTier3 ? "v" + activeRemoteVersion : verifiedBuiltinMeta != null ? "内置 v" + verifiedBuiltinMeta.webVersion : "无") +
+                ")，准备开始下载"
+            );
         }
 
         File stageSubdir = null;
+        String currentDownloadingAsset = "/";
         try {
+            logRun(NightcordDiagnostics.SEV_INFO, "download", "开始下载网页资源包: " + TRUSTED_ORIGIN);
             byte[] indexBytes = fetchRemoteAsset("/");
             validateArtifact("/index.html", indexBytes);
             String html = new String(indexBytes, StandardCharsets.UTF_8);
@@ -238,6 +468,7 @@ public class NightcordWebCacheManager {
                     continue;
                 }
                 visited.add(nextPath);
+                currentDownloadingAsset = nextPath;
 
                 byte[] body = fetchRemoteAsset(nextPath);
                 validateArtifact(nextPath, body);
@@ -246,7 +477,7 @@ public class NightcordWebCacheManager {
                 String lowerPath = nextPath.toLowerCase(Locale.US);
                 if (lowerPath.endsWith(".js") || lowerPath.endsWith(".mjs") || lowerPath.endsWith(".css")) {
                     String text = new String(body, StandardCharsets.UTF_8);
-                    for (String extra : extractAssetsFromCode(text)) {
+                    for (String extra : extractAssetsFromCode(text, nextPath)) {
                         knownAssets.add(extra);
                         if (!visited.contains(extra)) {
                             queue.add(extra);
@@ -263,6 +494,7 @@ public class NightcordWebCacheManager {
                 );
             }
 
+            currentDownloadingAsset = "verify";
             int totalAssets = downloaded.size();
             emit(callback, Status.VERIFYING_RESOURCES, 0, totalAssets, 85);
 
@@ -282,14 +514,16 @@ public class NightcordWebCacheManager {
 
             String newVersionId = computeVersionId(indexSha, sortedHashes);
             String effectiveRemoteVersion = resolvedRemoteVersion != null ? resolvedRemoteVersion : activeRemoteVersion;
-            if (activeVersionId != null && activeVersionId.equals(newVersionId) && verifyVersionDirectory(activeVersionDir)) {
+            if (hasBootableTier1OrTier3 && activeVersionId != null && activeVersionId.equals(newVersionId) && verifyVersionDirectory(activeVersionDir)) {
                 if (resolvedRemoteVersion != null) {
-                    updateManifestRemoteVersion(activeVersionDir, resolvedRemoteVersion);
+                    updateManifestFields(activeVersionDir, resolvedRemoteVersion, Boolean.TRUE);
                 }
                 writeCurrentPointer(newVersionId, effectiveRemoteVersion);
                 activeRemoteVersion = effectiveRemoteVersion;
+                publishDiagnosticsSnapshot();
+                logRun(NightcordDiagnostics.SEV_INFO, "update", "远端资源内容哈希未变化，沿用已验证本地版本 v" + effectiveRemoteVersion);
                 emit(callback, Status.USING_LOCAL_VERSION, totalAssets, totalAssets, 100);
-                return new SyncResult(Status.USING_LOCAL_VERSION, true, newVersionId, effectiveRemoteVersion);
+                return buildSyncResult(Status.USING_LOCAL_VERSION, true, null, null);
             }
 
             stageSubdir = new File(stagingDir, newVersionId + "-" + System.currentTimeMillis());
@@ -328,6 +562,8 @@ public class NightcordWebCacheManager {
                 manifest.put("remoteVersion", resolvedRemoteVersion);
             }
             manifest.put("origin", TRUSTED_ORIGIN);
+            manifest.put("source", SOURCE_ONLINE_CACHE);
+            manifest.put("bootable", true);
             manifest.put("createdAt", System.currentTimeMillis());
             manifest.put("files", filesJson);
             writeBytes(new File(stageSubdir, "manifest.json"), manifest.toString(2).getBytes(StandardCharsets.UTF_8));
@@ -351,30 +587,117 @@ public class NightcordWebCacheManager {
             activeVersionId = newVersionId;
             activeVersionDir = finalVersionDir;
             activeRemoteVersion = resolvedRemoteVersion;
+            activeResourceSource = SOURCE_ONLINE_CACHE;
 
             pruneOldVersions(newVersionId);
-
+            publishDiagnosticsSnapshot();
+            logRun(
+                NightcordDiagnostics.SEV_INFO,
+                "update",
+                "更新成功，已原子切换至 v" + (resolvedRemoteVersion != null ? resolvedRemoteVersion : newVersionId) +
+                " (" + totalAssets + " 个文件 SHA-256 校验通过)"
+            );
             emit(callback, Status.UPDATE_COMPLETE, totalAssets, totalAssets, 100);
-            return new SyncResult(Status.UPDATE_COMPLETE, true, newVersionId, resolvedRemoteVersion);
+            return buildSyncResult(Status.UPDATE_COMPLETE, true, null, null);
         } catch (Exception e) {
             if (stageSubdir != null) {
                 deleteRecursively(stageSubdir);
             }
-            if (activeVersionDir != null) {
+            String errType = "verify".equals(currentDownloadingAsset) ? "CACHE_VERIFY_FAILED" : "BUNDLE_DOWNLOAD_FAILED";
+            String errTitle = "verify".equals(currentDownloadingAsset) ? "资源完整性校验失败" : "网页资源下载失败";
+            String errId = recordDiagnosticError(
+                errType,
+                NightcordDiagnostics.SEV_ERROR,
+                "WebCache",
+                errTitle,
+                "处理资源 " + currentDownloadingAsset + " 失败: " + e.getMessage(),
+                e,
+                TRUSTED_ORIGIN + currentDownloadingAsset,
+                extractHttpStatus(e)
+            );
+            logRun(NightcordDiagnostics.SEV_ERROR, "update", errTitle + " (" + currentDownloadingAsset + "): " + e.getMessage());
+
+            if (hasBootableTier1OrTier3 && activeVersionDir != null && verifyVersionDirectory(activeVersionDir)) {
                 Status fallbackStatus = isLikelyNetworkException(e)
                     ? Status.OFFLINE_USING_CACHED
                     : Status.UPDATE_FAILED_FALLBACK;
+                publishDiagnosticsSnapshot();
+                logRun(NightcordDiagnostics.SEV_WARN, "rollback", "回退旧版本继续使用缓存: " + activeVersionId);
                 emit(callback, fallbackStatus, 1, 1, 100);
-                return new SyncResult(fallbackStatus, true, activeVersionId, activeRemoteVersion);
+                return buildSyncResult(fallbackStatus, true, errId, e.getMessage());
+            }
+            if (verifiedBuiltinMeta != null) {
+                activateBuiltinTier();
+                Status fallbackStatus = isLikelyNetworkException(e)
+                    ? Status.OFFLINE_USING_BUILTIN
+                    : Status.UPDATE_FAILED_FALLBACK;
+                logRun(NightcordDiagnostics.SEV_WARN, "rollback", "在线更新失败，回退至 APK 内置网页 v" + verifiedBuiltinMeta.webVersion);
+                emit(callback, fallbackStatus, 1, 1, 100);
+                return buildSyncResult(fallbackStatus, true, errId, e.getMessage());
             }
             emit(callback, Status.FIRST_BOOT_OFFLINE, 0, 0, -1);
-            return new SyncResult(Status.FIRST_BOOT_OFFLINE, false, null, null);
+            return new SyncResult(
+                Status.FIRST_BOOT_OFFLINE,
+                false,
+                null,
+                null,
+                SOURCE_NONE,
+                "",
+                "",
+                errId,
+                e.getMessage()
+            );
         }
     }
 
-    public WebResourceResponse resolveCachedResponse(Uri uri, Map<String, String> requestHeaders) {
-        File versionDir = this.activeVersionDir;
-        if (versionDir == null || uri == null) {
+    /**
+     * Runtime failover when active Tier 1 online cache fails React mount / crashes WebView.
+     * Marks faulty cached version as non-bootable and moves cleanly to Tier 3 historical cache or Tier 2 APK builtin.
+     */
+    public synchronized SyncResult activateFailoverSource(String reason) {
+        logRun(NightcordDiagnostics.SEV_WARN, "failover", "触发运行时故障兜底切换，原因: " + reason);
+        String failedVersionId = activeVersionId;
+        File failedDir = activeVersionDir;
+        if (failedDir != null && failedVersionId != null) {
+            updateManifestFields(failedDir, null, Boolean.FALSE);
+        }
+
+        // Try Tier 3 historical verified cache excluding the failing versionId
+        File candidate = findBestVerifiedDiskVersion(failedVersionId);
+        if (candidate != null) {
+            activeVersionDir = candidate;
+            activeVersionId = candidate.getName();
+            activeRemoteVersion = readRemoteVersionFromManifest(candidate);
+            activeResourceSource = SOURCE_HISTORICAL_CACHE;
+            try {
+                writeCurrentPointer(activeVersionId, activeRemoteVersion);
+            } catch (Exception ignored) {
+            }
+            publishDiagnosticsSnapshot();
+            logRun(
+                NightcordDiagnostics.SEV_INFO,
+                "failover",
+                "已自动回退至历史可用本地缓存: " + activeVersionId + " (v" + getActiveWebVersion() + ")"
+            );
+            return buildSyncResult(Status.UPDATE_FAILED_FALLBACK, true, null, reason);
+        }
+
+        ensureBuiltinChecked();
+        if (verifiedBuiltinMeta != null && !SOURCE_APK_BUILTIN.equals(activeResourceSource)) {
+            activateBuiltinTier();
+            logRun(
+                NightcordDiagnostics.SEV_INFO,
+                "failover",
+                "无可用历史缓存，已自动回退至 APK 内置网页 v" + verifiedBuiltinMeta.webVersion
+            );
+            return buildSyncResult(Status.OFFLINE_USING_BUILTIN, true, null, reason);
+        }
+
+        return null;
+    }
+
+    public WebResourceResponse resolveCachedResponse(Uri uri, Map<String, String> requestHeaders, String method) {
+        if (uri == null) {
             return null;
         }
         String scheme = uri.getScheme();
@@ -391,12 +714,27 @@ public class NightcordWebCacheManager {
         if ("/api".equals(rawPath) || rawPath.startsWith("/api/")) {
             return null;
         }
+
+        if ("OPTIONS".equalsIgnoreCase(method)) {
+            Map<String, String> preflightHeaders = buildResponseHeaders("text/plain", rawPath);
+            return new WebResourceResponse("text/plain", "utf-8", 204, "No Content", preflightHeaders, new ByteArrayInputStream(new byte[0]));
+        }
+
         String encodedPath = uri.getEncodedPath();
         if (hasUnsafeSegments(rawPath) || (encodedPath != null && hasUnsafeSegments(encodedPath))) {
             return null;
         }
 
         String lookupPath = "/".equals(rawPath) ? "/index.html" : rawPath;
+        if (SOURCE_APK_BUILTIN.equals(activeResourceSource)) {
+            return resolveBuiltinResponse(rawPath, lookupPath, requestHeaders);
+        }
+
+        File versionDir = this.activeVersionDir;
+        if (versionDir == null) {
+            return null;
+        }
+
         File candidate = safeResolveInside(versionDir, lookupPath);
         if (candidate == null || !candidate.isFile()) {
             if (isSpaDocumentRequest(rawPath, requestHeaders)) {
@@ -414,16 +752,291 @@ public class NightcordWebCacheManager {
         try {
             InputStream stream = new BufferedInputStream(new FileInputStream(candidate));
             String mimeType = guessMimeType(lookupPath);
-            String encoding = mimeType.startsWith("text/") || mimeType.contains("javascript") || mimeType.contains("json") || mimeType.contains("svg")
-                ? "utf-8"
-                : null;
-            Map<String, String> headers = new HashMap<>();
-            headers.put("Cache-Control", "no-store");
-            headers.put("X-Nightcord-Cache", "verified-local");
-            return new WebResourceResponse(mimeType, encoding, 200, "OK", headers, stream);
+            String encoding = isTextMime(mimeType) ? "utf-8" : null;
+            return new WebResourceResponse(mimeType, encoding, 200, "OK", buildResponseHeaders(mimeType, lookupPath), stream);
         } catch (IOException e) {
+            recordDiagnosticError(
+                "CACHE_DISK_READ_ERROR",
+                NightcordDiagnostics.SEV_ERROR,
+                "WebCache",
+                "本地缓存资源读取失败",
+                "读取本地缓存文件失败: " + lookupPath + " - " + e.getMessage(),
+                e,
+                TRUSTED_ORIGIN + lookupPath,
+                0
+            );
             return null;
         }
+    }
+
+    public WebResourceResponse resolveCachedResponse(Uri uri, Map<String, String> requestHeaders) {
+        return resolveCachedResponse(uri, requestHeaders, "GET");
+    }
+
+    private WebResourceResponse resolveBuiltinResponse(
+        String rawPath,
+        String lookupPath,
+        Map<String, String> requestHeaders
+    ) {
+        BuiltinMeta meta = this.verifiedBuiltinMeta;
+        if (meta == null || builtinProvider == null || !builtinProvider.isAvailable()) {
+            return null;
+        }
+        String resolvedPath = lookupPath;
+        if (!meta.files.containsKey(resolvedPath)) {
+            if (isSpaDocumentRequest(rawPath, requestHeaders) && meta.files.containsKey("/index.html")) {
+                resolvedPath = "/index.html";
+            } else {
+                return null;
+            }
+        }
+        try {
+            String relAsset = BUILTIN_DIST_ROOT + resolvedPath;
+            InputStream stream = builtinProvider.openAsset(relAsset);
+            String mimeType = guessMimeType(resolvedPath);
+            String encoding = isTextMime(mimeType) ? "utf-8" : null;
+            return new WebResourceResponse(mimeType, encoding, 200, "OK", buildResponseHeaders(mimeType, resolvedPath), stream);
+        } catch (IOException e) {
+            recordDiagnosticError(
+                "BUILTIN_ASSET_READ_FAILED",
+                NightcordDiagnostics.SEV_ERROR,
+                "BuiltinWeb",
+                "APK 内置网页资源读取失败",
+                "读取 APK 内置资源失败: " + resolvedPath + " - " + e.getMessage(),
+                e,
+                TRUSTED_ORIGIN + resolvedPath,
+                0
+            );
+            return null;
+        }
+    }
+
+    private Map<String, String> buildResponseHeaders(String mimeType, String assetPath) {
+        Map<String, String> headers = new HashMap<>();
+        headers.put("Cache-Control", "no-store");
+        headers.put("Access-Control-Allow-Origin", TRUSTED_ORIGIN);
+        headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
+        headers.put("Vary", "Origin");
+        headers.put("X-Nightcord-Cache", SOURCE_APK_BUILTIN.equals(activeResourceSource) ? "apk-builtin" : "verified-local");
+        headers.put("X-Nightcord-Source", activeResourceSource);
+        headers.put("X-Nightcord-Web-Version", getActiveWebVersion());
+        return headers;
+    }
+
+    public JSONArray getVersionInventoryJson() {
+        JSONArray arr = new JSONArray();
+        ensureBuiltinChecked();
+        String currentActiveId = this.activeVersionId;
+        String currentSource = this.activeResourceSource;
+
+        File[] children = versionsDir.listFiles();
+        if (children != null) {
+            List<File> dirs = new ArrayList<>();
+            for (File child : children) {
+                if (child.isDirectory()) {
+                    dirs.add(child);
+                }
+            }
+            dirs.sort((a, b) -> Long.compare(readCreatedAt(b), readCreatedAt(a)));
+            for (File dir : dirs) {
+                JSONObject item = new JSONObject();
+                try {
+                    File manifestFile = new File(dir, "manifest.json");
+                    JSONObject m = manifestFile.isFile() ? new JSONObject(readTextFile(manifestFile)) : new JSONObject();
+                    String vid = dir.getName();
+                    boolean intact = verifyVersionDirectory(dir);
+                    boolean bootable = m.optBoolean("bootable", true);
+                    boolean isActive = vid.equals(currentActiveId) &&
+                        (SOURCE_ONLINE_CACHE.equals(currentSource) || SOURCE_HISTORICAL_CACHE.equals(currentSource));
+                    item.put("tier", isActive ? "Tier 1 · 当前在线缓存" : "Tier 3 · 历史本地缓存");
+                    item.put("versionId", vid);
+                    item.put("version", m.optString("remoteVersion", "unknown"));
+                    item.put("source", isActive ? currentSource : SOURCE_HISTORICAL_CACHE);
+                    item.put("commitSha", m.optString("commitSha", ""));
+                    long ts = m.optLong("createdAt", 0L);
+                    item.put("time", ts > 0 ? String.valueOf(ts) : "");
+                    item.put("integrityVerified", intact);
+                    item.put("bootable", bootable);
+                    item.put("isActive", isActive);
+                    JSONObject filesObj = m.optJSONObject("files");
+                    item.put("fileCount", filesObj != null ? filesObj.length() : 0);
+                    arr.put(item);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+
+        if (verifiedBuiltinMeta != null) {
+            JSONObject item = new JSONObject();
+            try {
+                boolean isActive = SOURCE_APK_BUILTIN.equals(currentSource);
+                item.put("tier", "Tier 2 · APK 内置网页快照");
+                item.put("versionId", "builtin-" + verifiedBuiltinMeta.webVersion);
+                item.put("version", verifiedBuiltinMeta.webVersion);
+                item.put("source", SOURCE_APK_BUILTIN);
+                item.put("commitSha", verifiedBuiltinMeta.commitSha);
+                item.put("time", verifiedBuiltinMeta.buildTime);
+                item.put("integrityVerified", true);
+                item.put("bootable", true);
+                item.put("isActive", isActive);
+                item.put("fileCount", verifiedBuiltinMeta.fileCount);
+                arr.put(item);
+            } catch (JSONException ignored) {
+            }
+        }
+        return arr;
+    }
+
+    private void ensureBuiltinChecked() {
+        if (builtinChecked) {
+            return;
+        }
+        builtinChecked = true;
+        if (builtinProvider == null || !builtinProvider.isAvailable()) {
+            logRun(NightcordDiagnostics.SEV_INFO, "builtin", "未在 APK 中检测到内置网页快照目录");
+            return;
+        }
+        try {
+            byte[] metaBytes = builtinProvider.readAllBytes(BUILTIN_META_PATH);
+            JSONObject metaJson = new JSONObject(new String(metaBytes, StandardCharsets.UTF_8));
+            String webVer = metaJson.optString("webVersion", "").trim();
+            String commitSha = metaJson.optString("commitSha", "").trim();
+            String buildTime = metaJson.optString("buildTime", "").trim();
+            JSONObject filesObj = metaJson.optJSONObject("files");
+            if (webVer.isEmpty() || filesObj == null || !filesObj.has("/index.html")) {
+                throw new IOException("builtin-meta.json 缺少必要字段或 /index.html");
+            }
+            Map<String, String> verifiedMap = new LinkedHashMap<>();
+            Iterator<String> keys = filesObj.keys();
+            while (keys.hasNext()) {
+                String assetPath = keys.next();
+                String expectedSha = filesObj.optString(assetPath, "");
+                if (expectedSha.isEmpty() || hasUnsafeSegments(assetPath)) {
+                    throw new IOException("非法内置资源路径或缺失摘要: " + assetPath);
+                }
+                byte[] assetBytes = builtinProvider.readAllBytes(BUILTIN_DIST_ROOT + assetPath);
+                String actualSha = sha256Hex(assetBytes);
+                if (!expectedSha.equalsIgnoreCase(actualSha)) {
+                    throw new IOException("APK 内置资源 SHA-256 校验失败: " + assetPath);
+                }
+                verifiedMap.put(assetPath, expectedSha);
+            }
+            verifiedBuiltinMeta = new BuiltinMeta(webVer, commitSha, buildTime, verifiedMap.size(), verifiedMap);
+            logRun(
+                NightcordDiagnostics.SEV_INFO,
+                "builtin",
+                "APK 内置网页快照校验通过: v" + webVer + " (" + verifiedMap.size() + " 个文件)"
+            );
+        } catch (Exception e) {
+            verifiedBuiltinMeta = null;
+            recordDiagnosticError(
+                "BUILTIN_SNAPSHOT_INVALID",
+                NightcordDiagnostics.SEV_ERROR,
+                "BuiltinWeb",
+                "APK 内置网页快照校验失败",
+                "APK 内置网页完整性验证失败，已跳过内置兜底: " + e.getMessage(),
+                e,
+                BUILTIN_META_PATH,
+                0
+            );
+            logRun(NightcordDiagnostics.SEV_ERROR, "builtin", "APK 内置网页快照校验失败: " + e.getMessage());
+        }
+    }
+
+    private boolean restoreBestVerifiedDiskVersion() {
+        String existingVersionId = readActiveVersionFromDisk();
+        if (existingVersionId != null) {
+            File dir = new File(versionsDir, existingVersionId);
+            if (isVersionBootable(dir) && verifyVersionDirectory(dir)) {
+                activeVersionId = existingVersionId;
+                activeVersionDir = dir;
+                activeRemoteVersion = readRemoteVersionFromDisk(existingVersionId);
+                activeResourceSource = SOURCE_ONLINE_CACHE;
+                return true;
+            }
+            logRun(NightcordDiagnostics.SEV_WARN, "cache_restore", "主缓存版本校验或启动状态异常，尝试回退历史本地缓存: " + existingVersionId);
+        }
+
+        File historical = findBestVerifiedDiskVersion(null);
+        if (historical != null) {
+            activeVersionId = historical.getName();
+            activeVersionDir = historical;
+            activeRemoteVersion = readRemoteVersionFromManifest(historical);
+            activeResourceSource = SOURCE_HISTORICAL_CACHE;
+            try {
+                writeCurrentPointer(activeVersionId, activeRemoteVersion);
+            } catch (Exception ignored) {
+            }
+            logRun(NightcordDiagnostics.SEV_WARN, "cache_restore", "已切换至历史本地缓存: " + activeVersionId);
+            return true;
+        }
+
+        activeVersionId = null;
+        activeVersionDir = null;
+        activeRemoteVersion = null;
+        activeResourceSource = SOURCE_NONE;
+        return false;
+    }
+
+    private File findBestVerifiedDiskVersion(String excludeVersionId) {
+        File[] children = versionsDir.listFiles();
+        if (children == null) {
+            return null;
+        }
+        List<File> candidates = new ArrayList<>();
+        for (File child : children) {
+            if (child.isDirectory() && (excludeVersionId == null || !excludeVersionId.equals(child.getName()))) {
+                candidates.add(child);
+            }
+        }
+        candidates.sort((a, b) -> Long.compare(readCreatedAt(b), readCreatedAt(a)));
+        for (File dir : candidates) {
+            if (isVersionBootable(dir) && verifyVersionDirectory(dir)) {
+                return dir;
+            }
+        }
+        return null;
+    }
+
+    private void activateBuiltinTier() {
+        activeVersionDir = null;
+        activeVersionId = null;
+        activeRemoteVersion = verifiedBuiltinMeta != null ? verifiedBuiltinMeta.webVersion : null;
+        activeResourceSource = SOURCE_APK_BUILTIN;
+        publishDiagnosticsSnapshot();
+    }
+
+    private void publishDiagnosticsSnapshot() {
+        if (diagnostics == null) {
+            return;
+        }
+        String commit = SOURCE_APK_BUILTIN.equals(activeResourceSource) && verifiedBuiltinMeta != null
+            ? verifiedBuiltinMeta.commitSha
+            : "";
+        String buildTime = SOURCE_APK_BUILTIN.equals(activeResourceSource) && verifiedBuiltinMeta != null
+            ? verifiedBuiltinMeta.buildTime
+            : "";
+        diagnostics.updateEnvironmentSnapshot(
+            getActiveWebVersion(),
+            activeVersionId != null ? activeVersionId : "",
+            commit,
+            activeResourceSource,
+            buildTime
+        );
+    }
+
+    private SyncResult buildSyncResult(Status status, boolean canEnterApp, String errId, String errSummary) {
+        return new SyncResult(
+            status,
+            canEnterApp,
+            activeVersionId,
+            getActiveWebVersion(),
+            activeResourceSource,
+            getActiveCommitSha(),
+            verifiedBuiltinMeta != null ? verifiedBuiltinMeta.buildTime : "",
+            errId,
+            errSummary
+        );
     }
 
     private void ensureDirectories() {
@@ -442,6 +1055,12 @@ public class NightcordWebCacheManager {
     }
 
     private boolean isNetworkConnected() {
+        if (networkStatusOverride) {
+            return Boolean.TRUE.equals(forcedNetworkConnected);
+        }
+        if (appContext == null) {
+            return false;
+        }
         ConnectivityManager cm = (ConnectivityManager) appContext.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) {
             return false;
@@ -454,64 +1073,25 @@ public class NightcordWebCacheManager {
         return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
     }
 
-    private String fetchRemoteVersionManifest() throws IOException, JSONException {
-        URL currentUrl = new URL(VERSION_MANIFEST_URL);
-        for (int hop = 0; hop < 3; hop++) {
-            HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
-            conn.setRequestMethod("GET");
-            conn.setConnectTimeout(VERSION_CONNECT_TIMEOUT_MS);
-            conn.setReadTimeout(VERSION_READ_TIMEOUT_MS);
-            conn.setInstanceFollowRedirects(false);
-            conn.setUseCaches(false);
-            conn.setRequestProperty("User-Agent", USER_AGENT);
-            conn.setRequestProperty("Cache-Control", "no-cache");
-            conn.setRequestProperty("Accept", "application/json");
-            try {
-                int code = conn.getResponseCode();
-                if (code == 301 || code == 302 || code == 307 || code == 308) {
-                    String loc = conn.getHeaderField("Location");
-                    if (loc == null || loc.trim().isEmpty()) {
-                        throw new IOException("Redirect without Location fetching version.json");
-                    }
-                    URL nextUrl = new URL(currentUrl, loc);
-                    String host = nextUrl.getHost() != null ? nextUrl.getHost().toLowerCase(Locale.US) : "";
-                    if (
-                        !"https".equalsIgnoreCase(nextUrl.getProtocol()) ||
-                        (!"raw.githubusercontent.com".equals(host) && !"github.com".equals(host))
-                    ) {
-                        throw new IOException("Rejected untrusted redirect host for version.json: " + host);
-                    }
-                    currentUrl = nextUrl;
-                    continue;
-                }
-                if (code != HttpURLConnection.HTTP_OK) {
-                    throw new IOException("HTTP " + code + " fetching version.json");
-                }
-                InputStream raw = conn.getInputStream();
-                if ("gzip".equalsIgnoreCase(conn.getContentEncoding()) && !(raw instanceof GZIPInputStream)) {
-                    raw = new GZIPInputStream(raw);
-                }
-                try (InputStream in = new BufferedInputStream(raw); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                    byte[] buf = new byte[4096];
-                    int total = 0;
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        total += n;
-                        if (total > MAX_VERSION_MANIFEST_BYTES) {
-                            throw new IOException("version.json exceeds size cap");
-                        }
-                        out.write(buf, 0, n);
-                    }
-                    return parseRemoteVersionJson(out.toByteArray());
-                }
-            } finally {
-                conn.disconnect();
-            }
-        }
-        throw new IOException("Too many redirects fetching version.json");
+    public static String buildCacheBustedVersionUrl(long nowMillis, String nonce) {
+        String safeNonce = (nonce == null || nonce.isEmpty()) ? "0" : nonce;
+        return VERSION_MANIFEST_URL + "?_nc_ts=" + nowMillis + "&_nc_n=" + safeNonce;
     }
 
-    private static String parseRemoteVersionJson(byte[] bytes) throws IOException, JSONException {
+    private String fetchRemoteVersionManifest() throws IOException, JSONException {
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("User-Agent", USER_AGENT);
+        headers.put("Cache-Control", "no-cache, no-store, max-age=0");
+        headers.put("Pragma", "no-cache");
+        headers.put("Accept", "application/json");
+
+        String nonce = Integer.toHexString(NONCE_RANDOM.nextInt());
+        String bustedUrl = buildCacheBustedVersionUrl(System.currentTimeMillis(), nonce);
+        byte[] bytes = transport.fetchUrlBytes(bustedUrl, headers, VERSION_CONNECT_TIMEOUT_MS, VERSION_READ_TIMEOUT_MS);
+        return parseRemoteVersionJson(bytes);
+    }
+
+    public static String parseRemoteVersionJson(byte[] bytes) throws IOException, JSONException {
         if (bytes == null || bytes.length == 0) {
             throw new IOException("Empty version.json response");
         }
@@ -531,45 +1111,14 @@ public class NightcordWebCacheManager {
     }
 
     private byte[] fetchRemoteAsset(String assetPath) throws IOException {
-        URL url = new URL(TRUSTED_ORIGIN + assetPath);
-        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
-        conn.setRequestMethod("GET");
-        conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
-        conn.setReadTimeout(READ_TIMEOUT_MS);
-        conn.setInstanceFollowRedirects(false);
-        conn.setUseCaches(false);
-        conn.setRequestProperty("User-Agent", USER_AGENT);
-        conn.setRequestProperty("Cache-Control", "no-cache");
-
-        try {
-            int code = conn.getResponseCode();
-            if (code != HttpURLConnection.HTTP_OK) {
-                throw new IOException("HTTP " + code + " fetching " + assetPath);
-            }
-            InputStream raw = conn.getInputStream();
-            String contentEncoding = conn.getContentEncoding();
-            if ("gzip".equalsIgnoreCase(contentEncoding) && !(raw instanceof GZIPInputStream)) {
-                raw = new GZIPInputStream(raw);
-            }
-            try (InputStream in = new BufferedInputStream(raw); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
-                byte[] buf = new byte[16384];
-                int total = 0;
-                int n;
-                while ((n = in.read(buf)) != -1) {
-                    total += n;
-                    if (total > MAX_ASSET_BYTES) {
-                        throw new IOException("Asset exceeds size cap: " + assetPath);
-                    }
-                    out.write(buf, 0, n);
-                }
-                return out.toByteArray();
-            }
-        } finally {
-            conn.disconnect();
-        }
+        Map<String, String> headers = new LinkedHashMap<>();
+        headers.put("User-Agent", USER_AGENT);
+        headers.put("Cache-Control", "no-cache, no-store");
+        headers.put("Pragma", "no-cache");
+        return transport.fetchUrlBytes(TRUSTED_ORIGIN + assetPath, headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
     }
 
-    private static void validateArtifact(String assetPath, byte[] bytes) throws IOException {
+    public static void validateArtifact(String assetPath, byte[] bytes) throws IOException {
         if (bytes == null || bytes.length == 0) {
             throw new IOException("Empty asset body for " + assetPath);
         }
@@ -593,21 +1142,28 @@ public class NightcordWebCacheManager {
         }
     }
 
-    private static List<String> extractAssetsFromHtml(String html) {
+    public static List<String> extractAssetsFromHtml(String html) {
         Set<String> out = new HashSet<>();
         Collections.addAll(out, CORE_PATHS);
         Matcher m = HTML_ATTR_PATTERN.matcher(html);
         while (m.find()) {
             String norm = normalizeSameOriginPath(m.group(1));
-            if (norm != null && !"/".equals(norm) && (norm.startsWith("/assets/") || STATIC_EXT_PATTERN.matcher(norm).find())) {
+            if (
+                norm != null &&
+                !"/".equals(norm) &&
+                (norm.startsWith("/assets/") || norm.startsWith("/src/assets/") || STATIC_EXT_PATTERN.matcher(norm).find())
+            ) {
                 out.add(norm);
             }
         }
         return new ArrayList<>(out);
     }
 
-    private static List<String> extractAssetsFromCode(String code) {
+    public static List<String> extractAssetsFromCode(String code, String sourceFilePath) {
         Set<String> out = new HashSet<>();
+        if (code == null || code.isEmpty()) {
+            return new ArrayList<>(out);
+        }
         Matcher assetsM = ASSETS_LITERAL_PATTERN.matcher(code);
         while (assetsM.find()) {
             String norm = normalizeSameOriginPath(assetsM.group(1));
@@ -617,15 +1173,14 @@ public class NightcordWebCacheManager {
         }
         Matcher relM = REL_CHUNK_PATTERN.matcher(code);
         while (relM.find()) {
-            String raw = relM.group(1);
-            String norm = normalizeSameOriginPath(raw.startsWith("./") ? "/assets/" + raw.substring(2) : raw);
+            String norm = resolveRelativeAssetPath(relM.group(1), sourceFilePath);
             if (norm != null) {
                 out.add(norm);
             }
         }
         Matcher cssM = CSS_URL_PATTERN.matcher(code);
         while (cssM.find()) {
-            String norm = normalizeSameOriginPath(cssM.group(1));
+            String norm = resolveRelativeAssetPath(cssM.group(1), sourceFilePath);
             if (norm != null && STATIC_EXT_PATTERN.matcher(norm).find()) {
                 out.add(norm);
             }
@@ -633,7 +1188,73 @@ public class NightcordWebCacheManager {
         return new ArrayList<>(out);
     }
 
-    private static String normalizeSameOriginPath(String rawRef) {
+    public static String resolveRelativeAssetPath(String rawRef, String sourceFilePath) {
+        if (rawRef == null) {
+            return null;
+        }
+        String trimmed = rawRef.trim();
+        if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith("?")) {
+            return null;
+        }
+        String lower = trimmed.toLowerCase(Locale.US);
+        if (
+            lower.startsWith("data:") ||
+            lower.startsWith("blob:") ||
+            lower.startsWith("javascript:") ||
+            lower.startsWith("mailto:") ||
+            lower.startsWith("http://") ||
+            trimmed.startsWith("//")
+        ) {
+            return null;
+        }
+        if (trimmed.startsWith("./") || trimmed.startsWith("../")) {
+            try {
+                String cleanSource = normalizeSameOriginPath(sourceFilePath);
+                if (cleanSource == null) {
+                    cleanSource = "/assets/index.js";
+                }
+                String[] srcParts = cleanSource.split("/");
+                int depth = 0;
+                for (int i = 0; i < srcParts.length - 1; i++) {
+                    if (!srcParts[i].isEmpty()) {
+                        depth++;
+                    }
+                }
+                String refClean = trimmed.split("[?#]")[0];
+                for (String seg : refClean.split("/")) {
+                    if (seg.isEmpty() || ".".equals(seg)) {
+                        continue;
+                    }
+                    if ("..".equals(seg)) {
+                        depth--;
+                        if (depth < 0) {
+                            return null;
+                        }
+                    } else {
+                        depth++;
+                    }
+                }
+                URI base = URI.create(TRUSTED_ORIGIN + cleanSource);
+                URI resolved = base.resolve(trimmed);
+                if (!"https".equalsIgnoreCase(resolved.getScheme()) || !TRUSTED_HOST.equalsIgnoreCase(resolved.getHost())) {
+                    return null;
+                }
+                if (hasUnsafeSegments(resolved.getRawPath())) {
+                    return null;
+                }
+                String path = resolved.getPath();
+                if (path == null || path.isEmpty() || "/api".equals(path) || path.startsWith("/api/")) {
+                    return null;
+                }
+                return path;
+            } catch (Exception e) {
+                return null;
+            }
+        }
+        return normalizeSameOriginPath(trimmed);
+    }
+
+    public static String normalizeSameOriginPath(String rawRef) {
         if (rawRef == null) {
             return null;
         }
@@ -650,40 +1271,46 @@ public class NightcordWebCacheManager {
             lower.startsWith("blob:") ||
             lower.startsWith("javascript:") ||
             lower.startsWith("mailto:") ||
-            lower.startsWith("http://")
+            lower.startsWith("http://") ||
+            trimmed.startsWith("//")
         ) {
             return null;
         }
 
-        Uri uri;
-        if (trimmed.startsWith("//")) {
-            return null;
-        } else if (trimmed.startsWith("/")) {
-            uri = Uri.parse(TRUSTED_ORIGIN + trimmed);
-        } else if (lower.startsWith("https://")) {
-            uri = Uri.parse(trimmed);
-        } else {
-            uri = Uri.parse(TRUSTED_ORIGIN + "/" + trimmed);
-        }
+        try {
+            URI uri;
+            if (trimmed.startsWith("/")) {
+                uri = URI.create(TRUSTED_ORIGIN + trimmed);
+            } else if (lower.startsWith("https://")) {
+                uri = URI.create(trimmed);
+            } else {
+                uri = URI.create(TRUSTED_ORIGIN + "/" + trimmed);
+            }
 
-        if (
-            !"https".equalsIgnoreCase(uri.getScheme()) ||
-            !TRUSTED_HOST.equalsIgnoreCase(uri.getHost()) ||
-            (uri.getPort() != -1 && uri.getPort() != 443)
-        ) {
+            if (
+                !"https".equalsIgnoreCase(uri.getScheme()) ||
+                !TRUSTED_HOST.equalsIgnoreCase(uri.getHost()) ||
+                (uri.getPort() != -1 && uri.getPort() != 443)
+            ) {
+                return null;
+            }
+            String path = uri.getPath();
+            if (path == null || path.isEmpty()) {
+                path = "/";
+            }
+            if ("/api".equals(path) || path.startsWith("/api/") || hasUnsafeSegments(path)) {
+                return null;
+            }
+            return path;
+        } catch (Exception e) {
             return null;
         }
-        String path = uri.getPath();
-        if (path == null || path.isEmpty()) {
-            path = "/";
-        }
-        if ("/api".equals(path) || path.startsWith("/api/") || hasUnsafeSegments(path)) {
-            return null;
-        }
-        return path;
     }
 
     private static boolean hasUnsafeSegments(String value) {
+        if (value == null) {
+            return true;
+        }
         String lower = value.toLowerCase(Locale.US);
         return lower.contains("..") || lower.contains("%2e") || lower.contains("\\") || lower.contains("%5c");
     }
@@ -730,23 +1357,62 @@ public class NightcordWebCacheManager {
             }
         }
         if (versionId != null && !versionId.isEmpty()) {
-            File manifestFile = new File(new File(versionsDir, versionId), "manifest.json");
-            if (manifestFile.isFile()) {
-                try {
-                    JSONObject manifest = new JSONObject(readTextFile(manifestFile));
-                    String rv = manifest.optString("remoteVersion", "").trim();
-                    if (!rv.isEmpty()) {
-                        return rv;
-                    }
-                } catch (IOException | JSONException ignored) {
-                }
-            }
+            return readRemoteVersionFromManifest(new File(versionsDir, versionId));
         }
         return null;
     }
 
-    private void updateManifestRemoteVersion(File versionDir, String remoteVersion) {
-        if (versionDir == null || remoteVersion == null || remoteVersion.isEmpty()) {
+    private static String readRemoteVersionFromManifest(File versionDir) {
+        if (versionDir == null) {
+            return null;
+        }
+        File manifestFile = new File(versionDir, "manifest.json");
+        if (!manifestFile.isFile()) {
+            return null;
+        }
+        try {
+            JSONObject manifest = new JSONObject(readTextFile(manifestFile));
+            String rv = manifest.optString("remoteVersion", "").trim();
+            return rv.isEmpty() ? null : rv;
+        } catch (IOException | JSONException e) {
+            return null;
+        }
+    }
+
+    private static long readCreatedAt(File versionDir) {
+        if (versionDir == null) {
+            return 0L;
+        }
+        File manifestFile = new File(versionDir, "manifest.json");
+        if (!manifestFile.isFile()) {
+            return versionDir.lastModified();
+        }
+        try {
+            JSONObject manifest = new JSONObject(readTextFile(manifestFile));
+            return manifest.optLong("createdAt", versionDir.lastModified());
+        } catch (IOException | JSONException e) {
+            return versionDir.lastModified();
+        }
+    }
+
+    private static boolean isVersionBootable(File versionDir) {
+        if (versionDir == null) {
+            return false;
+        }
+        File manifestFile = new File(versionDir, "manifest.json");
+        if (!manifestFile.isFile()) {
+            return false;
+        }
+        try {
+            JSONObject manifest = new JSONObject(readTextFile(manifestFile));
+            return manifest.optBoolean("bootable", true);
+        } catch (IOException | JSONException e) {
+            return false;
+        }
+    }
+
+    private void updateManifestFields(File versionDir, String remoteVersion, Boolean bootable) {
+        if (versionDir == null) {
             return;
         }
         File manifestFile = new File(versionDir, "manifest.json");
@@ -755,10 +1421,12 @@ public class NightcordWebCacheManager {
         }
         try {
             JSONObject manifest = new JSONObject(readTextFile(manifestFile));
-            if (remoteVersion.equals(manifest.optString("remoteVersion", "").trim())) {
-                return;
+            if (remoteVersion != null && !remoteVersion.isEmpty()) {
+                manifest.put("remoteVersion", remoteVersion);
             }
-            manifest.put("remoteVersion", remoteVersion);
+            if (bootable != null) {
+                manifest.put("bootable", bootable.booleanValue());
+            }
             File tmp = new File(versionDir, "manifest.json.tmp-" + System.currentTimeMillis());
             writeBytes(tmp, manifest.toString(2).getBytes(StandardCharsets.UTF_8));
             if (!tmp.renameTo(manifestFile)) {
@@ -769,7 +1437,7 @@ public class NightcordWebCacheManager {
         }
     }
 
-    private boolean verifyVersionDirectory(File versionDir) {
+    public boolean verifyVersionDirectory(File versionDir) {
         if (versionDir == null || !versionDir.isDirectory()) {
             return false;
         }
@@ -826,14 +1494,24 @@ public class NightcordWebCacheManager {
         if (children == null) {
             return;
         }
+        List<File> others = new ArrayList<>();
         for (File child : children) {
             if (!keepVersionId.equals(child.getName())) {
-                deleteRecursively(child);
+                others.add(child);
             }
+        }
+        others.sort(Comparator.comparingLong(NightcordWebCacheManager::readCreatedAt).reversed());
+        int kept = 0;
+        for (File dir : others) {
+            if (kept < MAX_HISTORICAL_VERSIONS && isVersionBootable(dir) && verifyVersionDirectory(dir)) {
+                kept++;
+                continue;
+            }
+            deleteRecursively(dir);
         }
     }
 
-    private static File safeResolveInside(File rootDir, String requestPath) {
+    public static File safeResolveInside(File rootDir, String requestPath) {
         if (rootDir == null || requestPath == null || hasUnsafeSegments(requestPath)) {
             return null;
         }
@@ -931,6 +1609,54 @@ public class NightcordWebCacheManager {
         );
     }
 
+    private static int extractHttpStatus(Exception e) {
+        if (e == null || e.getMessage() == null) {
+            return 0;
+        }
+        Matcher m = Pattern.compile("\\bHTTP\\s+(\\d{3})\\b").matcher(e.getMessage());
+        if (m.find()) {
+            try {
+                return Integer.parseInt(m.group(1));
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        return 0;
+    }
+
+    private void logRun(String level, String stage, String msg) {
+        if (diagnostics != null) {
+            diagnostics.recordRunLog(level, stage, msg);
+        }
+    }
+
+    private String recordDiagnosticError(
+        String type,
+        String severity,
+        String module,
+        String title,
+        String message,
+        Throwable throwable,
+        String url,
+        int httpStatus
+    ) {
+        if (diagnostics == null) {
+            return "";
+        }
+        return diagnostics.recordException(
+            type,
+            severity,
+            module,
+            title,
+            message,
+            throwable,
+            url,
+            httpStatus,
+            "",
+            "",
+            null
+        );
+    }
+
     private static int computeDownloadPercent(int downloadedCount, int totalKnown) {
         if (totalKnown <= 0) {
             return 5;
@@ -943,6 +1669,15 @@ public class NightcordWebCacheManager {
         if (callback != null) {
             callback.onProgress(new ProgressInfo(status, completed, total, percent));
         }
+    }
+
+    private static boolean isTextMime(String mimeType) {
+        return (
+            mimeType.startsWith("text/") ||
+            mimeType.contains("javascript") ||
+            mimeType.contains("json") ||
+            mimeType.contains("svg")
+        );
     }
 
     private static String guessMimeType(String assetPath) {
@@ -961,11 +1696,123 @@ public class NightcordWebCacheManager {
         if (lower.endsWith(".woff2")) return "font/woff2";
         if (lower.endsWith(".woff")) return "font/woff";
         if (lower.endsWith(".ttf")) return "font/ttf";
+        if (lower.endsWith(".otf")) return "font/otf";
         if (lower.endsWith(".mp3")) return "audio/mpeg";
         if (lower.endsWith(".wav")) return "audio/wav";
         if (lower.endsWith(".ogg")) return "audio/ogg";
         if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".webm")) return "video/webm";
         if (lower.endsWith(".wasm")) return "application/wasm";
         return "application/octet-stream";
+    }
+
+    private static final class AssetManagerBuiltinProvider implements BuiltinProvider {
+        private final AssetManager assets;
+
+        AssetManagerBuiltinProvider(AssetManager assets) {
+            this.assets = assets;
+        }
+
+        @Override
+        public boolean isAvailable() {
+            if (assets == null) {
+                return false;
+            }
+            try (InputStream ignored = assets.open(BUILTIN_META_PATH)) {
+                return true;
+            } catch (IOException e) {
+                return false;
+            }
+        }
+
+        @Override
+        public InputStream openAsset(String assetRelativePath) throws IOException {
+            return new BufferedInputStream(assets.open(assetRelativePath));
+        }
+
+        @Override
+        public byte[] readAllBytes(String assetRelativePath) throws IOException {
+            try (InputStream in = openAsset(assetRelativePath); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    out.write(buf, 0, n);
+                }
+                return out.toByteArray();
+            }
+        }
+    }
+
+    private static final class HttpRemoteTransport implements RemoteTransport {
+        @Override
+        public byte[] fetchUrlBytes(
+            String startUrl,
+            Map<String, String> headers,
+            int connectTimeoutMs,
+            int readTimeoutMs
+        ) throws IOException {
+            URL currentUrl = new URL(startUrl);
+            for (int hop = 0; hop < 4; hop++) {
+                HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(connectTimeoutMs);
+                conn.setReadTimeout(readTimeoutMs);
+                conn.setInstanceFollowRedirects(false);
+                conn.setUseCaches(false);
+                if (headers != null) {
+                    for (Map.Entry<String, String> entry : headers.entrySet()) {
+                        conn.setRequestProperty(entry.getKey(), entry.getValue());
+                    }
+                }
+                try {
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        if (loc == null || loc.trim().isEmpty()) {
+                            throw new IOException("Redirect without Location for " + currentUrl);
+                        }
+                        URL nextUrl = new URL(currentUrl, loc);
+                        String host = nextUrl.getHost() != null ? nextUrl.getHost().toLowerCase(Locale.US) : "";
+                        boolean trustedRedirect =
+                            "https".equalsIgnoreCase(nextUrl.getProtocol()) &&
+                            (
+                                TRUSTED_HOST.equals(host) ||
+                                "raw.githubusercontent.com".equals(host) ||
+                                "github.com".equals(host) ||
+                                "objects.githubusercontent.com".equals(host)
+                            );
+                        if (!trustedRedirect) {
+                            throw new IOException("Rejected untrusted redirect host: " + host);
+                        }
+                        currentUrl = nextUrl;
+                        continue;
+                    }
+                    if (code != HttpURLConnection.HTTP_OK) {
+                        throw new IOException("HTTP " + code + " fetching " + currentUrl);
+                    }
+                    InputStream raw = conn.getInputStream();
+                    if ("gzip".equalsIgnoreCase(conn.getContentEncoding()) && !(raw instanceof GZIPInputStream)) {
+                        raw = new GZIPInputStream(raw);
+                    }
+                    try (InputStream in = new BufferedInputStream(raw); ByteArrayOutputStream out = new ByteArrayOutputStream()) {
+                        byte[] buf = new byte[16384];
+                        int total = 0;
+                        int maxLimit = startUrl.contains("version.json") ? MAX_VERSION_MANIFEST_BYTES : MAX_ASSET_BYTES;
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            total += n;
+                            if (total > maxLimit) {
+                                throw new IOException("Response exceeds size cap for " + currentUrl);
+                            }
+                            out.write(buf, 0, n);
+                        }
+                        return out.toByteArray();
+                    }
+                } finally {
+                    conn.disconnect();
+                }
+            }
+            throw new IOException("Too many redirects fetching " + startUrl);
+        }
     }
 }

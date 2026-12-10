@@ -14,11 +14,33 @@ on:
         description: 'Android integer versionCode override (optional)'
         required: false
         default: ''
+      web_ref:
+        description: 'Upstream esahhk/nightcord_fan branch/tag/SHA for Android built-in snapshot'
+        required: false
+        default: 'main'
       publish_release:
         description: 'Publish GitHub Release for workflow_dispatch run'
         required: false
         type: boolean
         default: false
+      minimum_version:
+        description: 'Minimum compatible native App version (X.Y.Z) for update.json (optional)'
+        required: false
+        default: ''
+      force_update:
+        description: 'Require mandatory update in update.json'
+        required: false
+        type: boolean
+        default: false
+      changelog:
+        description: 'Native App release changelog for update.json (optional)'
+        required: false
+        default: ''
+      commit_update_manifest:
+        description: 'Commit updated update.json back to default branch'
+        required: false
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -58,15 +80,6 @@ jobs:
         working-directory: clients/android
         run: npm ci
 
-      - name: Run client integrity, TypeScript, and offline bundle unit tests
-        run: |
-          npm run build
-          npm --prefix clients/android run typecheck
-
-      - name: Sync Capacitor Android project
-        working-directory: clients/android
-        run: npx cap sync android
-
       - name: Resolve release metadata and validate signing secrets
         id: meta
         env:
@@ -103,6 +116,73 @@ jobs:
           echo "version_name=${RAW_VER}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
 
+      - name: Run client integrity, TypeScript, and offline bundle unit tests
+        run: |
+          npm run build
+          npm --prefix clients/android run typecheck
+
+      - name: Checkout and build upstream Nightcord web app for APK built-in fallback
+        id: builtin_web
+        run: |
+          WEB_REF="${{ github.event.inputs.web_ref }}"
+          WEB_REF="${WEB_REF:-main}"
+          WEB_DIR="${RUNNER_TEMP}/nightcord_fan"
+          rm -rf "${WEB_DIR}"
+          git clone --depth 1 --branch "${WEB_REF}" https://github.com/esahhk/nightcord_fan.git "${WEB_DIR}"
+          WEB_COMMIT="$(git -C "${WEB_DIR}" rev-parse HEAD)"
+          BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          cd "${WEB_DIR}"
+          if [[ -f package-lock.json ]]; then
+            npm ci
+          elif [[ -f pnpm-lock.yaml ]]; then
+            npx --yes pnpm install --frozen-lockfile
+          else
+            npm install --no-audit --no-fund
+          fi
+          npm run build
+
+          if [[ ! -f "${WEB_DIR}/dist/index.html" ]]; then
+            echo "Upstream web build failed: dist/index.html is missing" >&2
+            exit 1
+          fi
+
+          cd "${GITHUB_WORKSPACE}"
+          node clients/shared/prepare-android-builtin.mjs \
+            --dist "${WEB_DIR}/dist" \
+            --version-file "${WEB_DIR}/version.json" \
+            --commit "${WEB_COMMIT}" \
+            --build-time "${BUILD_TIME}" \
+            --app-version "${{ steps.meta.outputs.version_name }}" \
+            --app-code "${{ steps.meta.outputs.version_code }}" \
+            --out "clients/android/android/app/src/main/assets/nightcord-builtin" \
+            --summary-json "${RUNNER_TEMP}/builtin-summary.json"
+
+          if [[ ! -f "clients/android/android/app/src/main/assets/nightcord-builtin/builtin-meta.json" ]] || \
+             [[ ! -f "clients/android/android/app/src/main/assets/nightcord-builtin/dist/index.html" ]]; then
+            echo "Android built-in web snapshot verification failed" >&2
+            exit 1
+          fi
+
+          WEB_VER="$(node -e "const m=require('${RUNNER_TEMP}/builtin-summary.json'); console.log(m.webVersion)")"
+          FILE_COUNT="$(node -e "const m=require('${RUNNER_TEMP}/builtin-summary.json'); console.log(m.fileCount)")"
+          TOTAL_BYTES="$(node -e "const m=require('${RUNNER_TEMP}/builtin-summary.json'); console.log(m.totalBytes)")"
+          echo "web_version=${WEB_VER}" >> "$GITHUB_OUTPUT"
+          echo "web_commit=${WEB_COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "build_time=${BUILD_TIME}" >> "$GITHUB_OUTPUT"
+          echo "file_count=${FILE_COUNT}" >> "$GITHUB_OUTPUT"
+          echo "total_bytes=${TOTAL_BYTES}" >> "$GITHUB_OUTPUT"
+
+      - name: Sync Capacitor Android project
+        working-directory: clients/android
+        run: npx cap sync android
+
+      - name: Run Android JVM unit tests
+        working-directory: clients/android/android
+        run: |
+          chmod +x ./gradlew
+          ./gradlew testReleaseUnitTest --no-daemon
+
       - name: Decode Android release keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -123,12 +203,30 @@ jobs:
           chmod +x ./gradlew
           ./gradlew assembleRelease bundleRelease --no-daemon
 
-      - name: Collect Android Release artifacts
+      - name: Collect Android Release artifacts and write build summary
         run: |
           mkdir -p "${RUNNER_TEMP}/android-dist"
           VER="${{ steps.meta.outputs.version_name }}"
-          cp clients/android/android/app/build/outputs/apk/release/app-release.apk "${RUNNER_TEMP}/android-dist/Nightcord-v${VER}-android-release.apk"
-          cp clients/android/android/app/build/outputs/bundle/release/app-release.aab "${RUNNER_TEMP}/android-dist/Nightcord-v${VER}-android-release.aab"
+          APK_OUT="${RUNNER_TEMP}/android-dist/Nightcord-v${VER}-android-release.apk"
+          AAB_OUT="${RUNNER_TEMP}/android-dist/Nightcord-v${VER}-android-release.aab"
+          cp clients/android/android/app/build/outputs/apk/release/app-release.apk "${APK_OUT}"
+          cp clients/android/android/app/build/outputs/bundle/release/app-release.aab "${AAB_OUT}"
+          APK_SIZE="$(wc -c < "${APK_OUT}")"
+          AAB_SIZE="$(wc -c < "${AAB_OUT}")"
+          {
+            echo "## Nightcord Android Release Summary"
+            echo ""
+            echo "| Item | Value |"
+            echo "| --- | --- |"
+            echo "| Android Version | \`v${VER} (${{ steps.meta.outputs.version_code }})\` |"
+            echo "| Built-in Web Version | \`v${{ steps.builtin_web.outputs.web_version }}\` |"
+            echo "| Upstream Commit SHA | \`${{ steps.builtin_web.outputs.web_commit }}\` |"
+            echo "| Built-in Snapshot Time | \`${{ steps.builtin_web.outputs.build_time }}\` |"
+            echo "| Built-in Web Assets | \`${{ steps.builtin_web.outputs.file_count }} files (${{ steps.builtin_web.outputs.total_bytes }} bytes)\` |"
+            echo "| Release APK | \`Nightcord-v${VER}-android-release.apk (${APK_SIZE} bytes)\` |"
+            echo "| Release AAB | \`Nightcord-v${VER}-android-release.aab (${AAB_SIZE} bytes)\` |"
+            echo "| Verification | \`npm run build + typecheck + prepare-android-builtin + testReleaseUnitTest + assembleRelease + bundleRelease\` |"
+          } >> "${GITHUB_STEP_SUMMARY}"
 
       - name: Shred temporary keystore
         if: always()
@@ -538,11 +636,22 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [build-android, build-windows, build-linux, build-ios]
-    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == 'true'
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_release == true || github.event.inputs.publish_release == 'true'
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
+      - name: Checkout default branch for update manifest maintenance
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       - name: Download Android Release artifacts
         uses: actions/download-artifact@v4
         with:
@@ -567,16 +676,53 @@ jobs:
           name: nightcord-ios-release
           path: release-assets
 
-      - name: Resolve release tag
+      - name: Resolve release tag and version
         id: rel
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF_NAME}"
+            VER="${GITHUB_REF_NAME#v}"
           else
             VER="${{ github.event.inputs.version_name }}"
-            TAG="v${VER:-2.7.0}"
+            VER="${VER:-2.7.0}"
+            TAG="v${VER}"
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Compute artifact SHA-256 digests and update update.json
+        env:
+          REL_TAG: ${{ steps.rel.outputs.tag }}
+          REL_VER: ${{ steps.rel.outputs.version }}
+          MIN_VER: ${{ github.event.inputs.minimum_version }}
+          FORCE_UPD: ${{ github.event.inputs.force_update }}
+          CHANGELOG_TEXT: ${{ github.event.inputs.changelog }}
+        run: |
+          node clients/shared/update-manifest.mjs \
+            --in update.json \
+            --out update.json \
+            --assets-dir release-assets \
+            --version "${REL_VER}" \
+            --tag "${REL_TAG}" \
+            --repo "${{ github.repository }}" \
+            --minimum-version "${MIN_VER}" \
+            --force-update "${FORCE_UPD}" \
+            --changelog "${CHANGELOG_TEXT}"
+          cp update.json release-assets/update.json
+
+      - name: Commit updated update.json to default branch
+        if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.commit_update_manifest == true || github.event.inputs.commit_update_manifest == 'true'
+        run: |
+          if ! git diff --quiet -- update.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add update.json
+            git commit -m "chore(release): update update.json for ${{ steps.rel.outputs.tag }} [skip ci]"
+            git pull --rebase origin "${{ github.event.repository.default_branch }}"
+            git push origin "HEAD:${{ github.event.repository.default_branch }}"
+          else
+            echo "No changes in update.json to commit."
+          fi
 
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
@@ -591,3 +737,4 @@ jobs:
             release-assets/*.msi
             release-assets/*.tar.gz
             release-assets/*.ipa
+            release-assets/update.json

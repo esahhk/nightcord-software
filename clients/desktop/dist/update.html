@@ -1,0 +1,320 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Nightcord 应用更新</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        background: #51476A;
+        color: #EFEBF5;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Noto Sans JP", sans-serif;
+      }
+      .shell {
+        min-height: 100%;
+        display: flex;
+        flex-direction: column;
+      }
+      .topbar {
+        height: 28px;
+        flex-shrink: 0;
+        background: #3E365B;
+        border-bottom: 1px solid #29203B;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        padding: 0 14px;
+        font-size: 11.5px;
+        color: #C5BED4;
+      }
+      .dots { display: flex; gap: 8px; }
+      .dot { width: 11px; height: 11px; border-radius: 50%; }
+      .stage {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 18px;
+      }
+      .card {
+        width: 100%;
+        max-width: 420px;
+        background: #3E365B;
+        border: 1px solid #6B6483;
+        border-radius: 12px;
+        padding: 22px 20px 20px;
+        box-shadow: 0 14px 28px rgba(0, 0, 0, 0.35);
+      }
+      .header {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 14px;
+      }
+      .header-text { min-width: 0; flex: 1; }
+      h1 {
+        margin: 0 0 4px;
+        font-size: 16px;
+        color: #FFFFFF;
+      }
+      .ver-line {
+        font-size: 12.5px;
+        color: #45DDFD;
+        font-weight: 600;
+      }
+      .force-banner {
+        display: none;
+        margin-bottom: 12px;
+        padding: 8px 10px;
+        border-radius: 6px;
+        background: rgba(254, 85, 168, 0.16);
+        border: 1px solid #FE55A8;
+        color: #FFD7EA;
+        font-size: 12px;
+        line-height: 1.45;
+      }
+      .notes-label {
+        font-size: 12px;
+        color: #C5BED4;
+        margin-bottom: 6px;
+      }
+      .notes-box {
+        background: #29203B;
+        border: 1px solid #5D5578;
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-size: 12.5px;
+        line-height: 1.55;
+        color: #EFEBF5;
+        max-height: 168px;
+        overflow-y: auto;
+        white-space: pre-wrap;
+        word-break: break-word;
+        margin-bottom: 14px;
+      }
+      .progress-box {
+        display: none;
+        margin-bottom: 14px;
+      }
+      .track {
+        width: 100%;
+        height: 6px;
+        background: #29203B;
+        border: 1px solid #6B6483;
+        border-radius: 3px;
+        overflow: hidden;
+      }
+      .fill {
+        height: 100%;
+        width: 0%;
+        background: #45DDFD;
+        transition: width 140ms ease;
+      }
+      .progress-meta {
+        margin-top: 6px;
+        display: flex;
+        justify-content: space-between;
+        font-size: 11.5px;
+        color: #C5BED4;
+      }
+      .error-box {
+        display: none;
+        margin-bottom: 14px;
+        padding: 9px 11px;
+        border-radius: 6px;
+        background: rgba(254, 85, 168, 0.14);
+        border: 1px solid #FE55A8;
+        color: #FFD7EA;
+        font-size: 12px;
+        line-height: 1.5;
+        word-break: break-word;
+      }
+      .actions {
+        display: flex;
+        gap: 10px;
+        justify-content: flex-end;
+        flex-wrap: wrap;
+      }
+      .btn {
+        height: 36px;
+        padding: 0 16px;
+        border-radius: 6px;
+        border: 1px solid #7D7694;
+        background: #51476A;
+        color: #FFFFFF;
+        font-size: 13px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .btn:hover:not(:disabled) {
+        background: #6B6483;
+      }
+      .btn:disabled {
+        opacity: 0.55;
+        cursor: default;
+      }
+      .btn-primary {
+        background: #315D70;
+        border-color: #45DDFD;
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: #3B7288;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="shell">
+      <header class="topbar">
+        <span>Nightcord Desktop Update</span>
+        <span class="dots" aria-hidden="true">
+          <span class="dot" style="background: #45DDFD"></span>
+          <span class="dot" style="background: #FFDD57"></span>
+          <span class="dot" style="background: #FE55A8"></span>
+        </span>
+      </header>
+      <main class="stage">
+        <section class="card">
+          <div class="header">
+            <svg width="44" height="44" viewBox="0 0 100 100" aria-hidden="true">
+              <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
+              <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
+              <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
+              <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
+            </svg>
+            <div class="header-text">
+              <h1 id="upd-title">发现 Nightcord 新版本</h1>
+              <div class="ver-line" id="upd-versions">v2.7.0 → v2.7.1</div>
+            </div>
+          </div>
+          <div class="force-banner" id="force-banner">
+            此更新为强制更新（或当前版本低于最低兼容要求），完成更新前无法继续使用旧版本。
+          </div>
+          <div class="notes-label" id="notes-label">更新日志</div>
+          <div class="notes-box" id="notes-box">正在载入更新说明…</div>
+          <div class="progress-box" id="progress-box">
+            <div class="track"><div class="fill" id="progress-fill"></div></div>
+            <div class="progress-meta">
+              <span id="progress-stage">准备下载安装包…</span>
+              <span id="progress-pct">0%</span>
+            </div>
+          </div>
+          <div class="error-box" id="error-box"></div>
+          <div class="actions">
+            <button type="button" class="btn" id="btn-later" onclick="sendAction('later')">稍后更新</button>
+            <button type="button" class="btn btn-primary" id="btn-update" onclick="sendAction('start')">立即更新</button>
+          </div>
+        </section>
+      </main>
+    </div>
+    <script>
+      (function () {
+        var state = {
+          mandatory: false,
+          currentVersion: '2.7.0',
+          latestVersion: '2.7.0',
+          changelog: ''
+        };
+
+        window.sendAction = function (action) {
+          var btnUpdate = document.getElementById('btn-update');
+          var btnLater = document.getElementById('btn-later');
+          if (action === 'start') {
+            if (btnUpdate) {
+              btnUpdate.disabled = true;
+              btnUpdate.textContent = '正在准备…';
+            }
+            if (btnLater) btnLater.disabled = true;
+            var errBox = document.getElementById('error-box');
+            if (errBox) errBox.style.display = 'none';
+          }
+          window.location.href = '?nc_action=' + encodeURIComponent(action) + '&_t=' + Date.now();
+        };
+
+        window.__ncInitAppUpdate = function (payload) {
+          if (!payload) return;
+          state = payload;
+          var verEl = document.getElementById('upd-versions');
+          var notesEl = document.getElementById('notes-box');
+          var forceEl = document.getElementById('force-banner');
+          var btnLater = document.getElementById('btn-later');
+          var btnUpdate = document.getElementById('btn-update');
+
+          if (verEl) {
+            verEl.textContent = '当前 v' + (payload.currentVersion || '?') + ' → 最新 v' + (payload.latestVersion || '?');
+          }
+          if (notesEl) {
+            notesEl.textContent = payload.changelog && payload.changelog.trim()
+              ? payload.changelog
+              : 'Nightcord 客户端常规版本更新与问题修复。';
+          }
+          if (forceEl) {
+            forceEl.style.display = payload.mandatory ? 'block' : 'none';
+          }
+          if (btnLater) {
+            btnLater.style.display = payload.mandatory ? 'none' : 'inline-block';
+          }
+          if (btnUpdate) {
+            btnUpdate.disabled = false;
+            btnUpdate.textContent = payload.platform === 'windows' ? '立即下载并安装' : '前往下载新版本';
+          }
+        };
+
+        window.__ncUpdateProgress = function (progress) {
+          if (!progress) return;
+          var box = document.getElementById('progress-box');
+          var fill = document.getElementById('progress-fill');
+          var stage = document.getElementById('progress-stage');
+          var pct = document.getElementById('progress-pct');
+          var btnUpdate = document.getElementById('btn-update');
+          var btnLater = document.getElementById('btn-later');
+          var errBox = document.getElementById('error-box');
+
+          if (progress.phase === 'error') {
+            if (box) box.style.display = 'none';
+            if (errBox) {
+              errBox.style.display = 'block';
+              errBox.textContent = progress.message || '更新失败，请重试。';
+            }
+            if (btnUpdate) {
+              btnUpdate.disabled = false;
+              btnUpdate.textContent = '重试更新';
+            }
+            if (btnLater && !state.mandatory) {
+              btnLater.disabled = false;
+            }
+            return;
+          }
+
+          if (errBox) errBox.style.display = 'none';
+          if (box) box.style.display = 'block';
+          var p = Math.max(0, Math.min(100, Number(progress.percent || 0)));
+          if (fill) fill.style.width = p + '%';
+          if (pct) pct.textContent = p + '%';
+          if (stage) stage.textContent = progress.message || '正在更新…';
+          if (btnUpdate) {
+            btnUpdate.disabled = true;
+            btnUpdate.textContent = progress.phase === 'verifying'
+              ? '正在校验 SHA-256…'
+              : progress.phase === 'launching'
+                ? '正在启动安装程序…'
+                : '正在下载…';
+          }
+        };
+
+        document.addEventListener('DOMContentLoaded', function () {
+          var isTauriHost =
+            window.location.protocol === 'tauri:' ||
+            window.location.hostname.toLowerCase() === 'tauri.localhost';
+          if (isTauriHost) {
+            window.location.href = '?nc_action=ready&_t=' + Date.now();
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>

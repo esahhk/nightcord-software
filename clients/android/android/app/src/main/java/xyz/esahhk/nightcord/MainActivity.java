@@ -4,10 +4,13 @@ import android.Manifest;
 import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.ContentResolver;
 import android.content.ContentValues;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.database.Cursor;
@@ -15,6 +18,7 @@ import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
+import android.net.http.SslError;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
@@ -23,6 +27,7 @@ import android.os.Looper;
 import android.os.ext.SdkExtensions;
 import android.provider.MediaStore;
 import android.provider.OpenableColumns;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.Base64;
 import android.util.TypedValue;
@@ -35,8 +40,11 @@ import android.webkit.DownloadListener;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
 import android.webkit.PermissionRequest;
+import android.webkit.RenderProcessGoneDetail;
+import android.webkit.SslErrorHandler;
 import android.webkit.URLUtil;
 import android.webkit.ValueCallback;
+import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
@@ -45,6 +53,8 @@ import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
+import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 import androidx.activity.OnBackPressedCallback;
@@ -52,6 +62,7 @@ import androidx.activity.result.ActivityResultLauncher;
 import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.RequiresApi;
 import androidx.core.content.ContextCompat;
+import androidx.core.content.FileProvider;
 import androidx.core.graphics.Insets;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
@@ -96,21 +107,36 @@ public class MainActivity extends BridgeActivity {
     private static final int MAX_CHUNK_BASE64_LEN = 2 * 1024 * 1024;
     private static final int MAX_ACTIVE_DOWNLOADS = 4;
     private static final String TEMP_EXPORT_PREFIX = "nc-export-";
+    private static final String ACTION_OPEN_DIAGNOSTICS = "xyz.esahhk.nightcord.OPEN_DIAGNOSTICS";
+    private static final long STARTUP_RENDER_TIMEOUT_MS = 12000L;
 
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService cacheExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService appUpdateExecutor = Executors.newSingleThreadExecutor();
     private final ExecutorService exportExecutor = Executors.newSingleThreadExecutor();
     private final AtomicBoolean syncInFlight = new AtomicBoolean(false);
+    private final AtomicBoolean appUpdateCheckedThisLaunch = new AtomicBoolean(false);
     private final AtomicBoolean appPageLoaded = new AtomicBoolean(false);
+    private final AtomicBoolean failoverUsedThisAttempt = new AtomicBoolean(false);
+    private final AtomicBoolean renderProcessCrashed = new AtomicBoolean(false);
     private final Queue<SafExportRequest> safExportQueue = new ArrayDeque<>();
 
+    private NightcordDiagnostics diagnostics;
     private NightcordWebCacheManager cacheManager;
+    private NightcordAppUpdater appUpdater;
     private String bridgeToken;
     private NightcordDownloadBridge downloadBridge;
+    private NightcordDiagnosticsBridge diagnosticsBridge;
     private ActivityResultLauncher<Intent> safExportLauncher;
     private ActivityResultLauncher<Intent> fileChooserLauncher;
+    private ActivityResultLauncher<Intent> diagnosticsLauncher;
+    private ActivityResultLauncher<Intent> unknownSourcesLauncher;
     private ValueCallback<Uri[]> pendingFilePathCallback;
     private SafExportRequest activeSafExport;
+    private AlertDialog appUpdateDialog;
+    private NightcordAppUpdater.UpdateCheckResult activeAppUpdateResult;
+    private File pendingInstallApkFile;
+    private volatile boolean mandatoryAppUpdateBlocking = false;
 
     private FrameLayout bootOverlay;
     private TextView bootTitleView;
@@ -122,20 +148,50 @@ public class MainActivity extends BridgeActivity {
     private TextView bootProgressPercentView;
     private TextView bootUrlView;
     private ObjectAnimator indeterminateAnimator;
+    private LinearLayout bootActionRow;
     private Button bootRetryButton;
+    private Button bootDiagDetailButton;
+    private Button bootCopyReportButton;
+    private volatile String lastBootErrorId = "";
     private int lastProgressPercent = -1;
-    private final Runnable fallbackHideRunnable = this::hideBootOverlayIfReady;
+    private final Runnable startupTimeoutRunnable = this::handleStartupRenderTimeout;
 
     @SuppressLint("SetJavaScriptEnabled")
     @Override
     protected void onCreate(Bundle savedInstanceState) {
+        diagnostics = NightcordDiagnostics.getInstance(this);
+        diagnostics.installUncaughtExceptionHandler();
+        diagnostics.recordRunLog(NightcordDiagnostics.SEV_INFO, "app_launch", "Nightcord Android 启动");
+
         super.onCreate(savedInstanceState);
 
         getWindow().setBackgroundDrawable(new ColorDrawable(0xFF3E365B));
 
         cleanupStaleExportTemps();
         cacheManager = new NightcordWebCacheManager(this);
+        appUpdater = new NightcordAppUpdater(this, diagnostics);
         bridgeToken = generateBridgeToken();
+        diagnosticsLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                if (result.getResultCode() == NightcordDiagnosticsActivity.RESULT_RETRY_RELOAD) {
+                    failoverUsedThisAttempt.set(false);
+                    startCacheSync();
+                }
+            }
+        );
+        unknownSourcesLauncher = registerForActivityResult(
+            new ActivityResultContracts.StartActivityForResult(),
+            result -> {
+                if (pendingInstallApkFile != null && pendingInstallApkFile.isFile()) {
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls()) {
+                        File apk = pendingInstallApkFile;
+                        pendingInstallApkFile = null;
+                        triggerApkSystemInstaller(apk);
+                    }
+                }
+            }
+        );
         safExportLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
@@ -212,7 +268,9 @@ public class MainActivity extends BridgeActivity {
         cookieManager.setAcceptThirdPartyCookies(webView, false);
 
         downloadBridge = new NightcordDownloadBridge();
+        diagnosticsBridge = new NightcordDiagnosticsBridge();
         webView.addJavascriptInterface(downloadBridge, "__nightcordNativeDownload");
+        webView.addJavascriptInterface(diagnosticsBridge, "__nightcordDiagnostics");
 
         // Detach initial Capacitor load before first event loop tick so unverified online/offline states never flash.
         webView.stopLoading();
@@ -223,6 +281,32 @@ public class MainActivity extends BridgeActivity {
 
         installBootOverlay();
         startCacheSync();
+        checkAppUpdateOnceOnLaunch();
+
+        if (getIntent() != null && ACTION_OPEN_DIAGNOSTICS.equals(getIntent().getAction())) {
+            openDiagnosticsActivity(null);
+        }
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        if (intent != null && ACTION_OPEN_DIAGNOSTICS.equals(intent.getAction())) {
+            openDiagnosticsActivity(null);
+        }
+    }
+
+    @Override
+    public void onResume() {
+        super.onResume();
+        if (renderProcessCrashed.compareAndSet(true, false)) {
+            showBootFatalError(
+                lastBootErrorId,
+                "WebView 渲染进程意外终止",
+                "页面内核此前异常退出，可查看诊断详情或点击重试重新进入 Nightcord。"
+            );
+        }
     }
 
     @Override
@@ -246,9 +330,13 @@ public class MainActivity extends BridgeActivity {
 
     @Override
     public void onDestroy() {
-        mainHandler.removeCallbacks(fallbackHideRunnable);
+        mainHandler.removeCallbacks(startupTimeoutRunnable);
         stopIndeterminateAnimation();
+        if (appUpdateDialog != null && appUpdateDialog.isShowing()) {
+            appUpdateDialog.dismiss();
+        }
         cacheExecutor.shutdownNow();
+        appUpdateExecutor.shutdownNow();
         exportExecutor.shutdownNow();
         if (pendingFilePathCallback != null) {
             pendingFilePathCallback.onReceiveValue(null);
@@ -287,10 +375,18 @@ public class MainActivity extends BridgeActivity {
         // Top Nightcord bar
         LinearLayout topBar = new LinearLayout(this);
         topBar.setOrientation(LinearLayout.HORIZONTAL);
-        topBar.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        topBar.setGravity(Gravity.CENTER_VERTICAL);
         topBar.setBackgroundColor(Color.parseColor("#3E365B"));
         int padH = dp(14);
         topBar.setPadding(padH, 0, padH, 0);
+
+        TextView topDiagTrigger = new TextView(this);
+        topDiagTrigger.setText("诊断中心");
+        topDiagTrigger.setTextColor(Color.parseColor("#A8A0B9"));
+        topDiagTrigger.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f);
+        topDiagTrigger.setOnClickListener(v -> openDiagnosticsActivity(lastBootErrorId));
+        topBar.addView(topDiagTrigger, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
         topBar.addView(makeDotView("#45DDFD", 0));
         topBar.addView(makeDotView("#FFDD57", dp(8)));
         topBar.addView(makeDotView("#FE55A8", dp(8)));
@@ -410,26 +506,36 @@ public class MainActivity extends BridgeActivity {
         bootProgressSection.addView(metaRow, metaLp);
         card.addView(bootProgressSection, progSectionLp);
 
-        bootRetryButton = new Button(this);
-        bootRetryButton.setAllCaps(false);
-        bootRetryButton.setTextColor(Color.WHITE);
-        bootRetryButton.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
-        bootRetryButton.setText(getLocalizedRetryLabel());
-        GradientDrawable btnBg = new GradientDrawable();
-        btnBg.setColor(Color.parseColor("#51476A"));
-        btnBg.setStroke(dp(1), Color.parseColor("#7D7694"));
-        btnBg.setCornerRadius(dp(6));
-        bootRetryButton.setBackground(btnBg);
-        bootRetryButton.setPadding(dp(20), 0, dp(20), 0);
-        bootRetryButton.setVisibility(View.GONE);
-        bootRetryButton.setOnClickListener(v -> startCacheSync());
+        bootActionRow = new LinearLayout(this);
+        bootActionRow.setOrientation(LinearLayout.HORIZONTAL);
+        bootActionRow.setGravity(Gravity.CENTER);
+        bootActionRow.setVisibility(View.GONE);
+
+        bootRetryButton = makeBootActionButton(getLocalizedRetryLabel(), "#51476A", "#45DDFD");
+        bootRetryButton.setOnClickListener(v -> {
+            failoverUsedThisAttempt.set(false);
+            startCacheSync();
+        });
+        bootActionRow.addView(bootRetryButton, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38)));
+
+        bootDiagDetailButton = makeBootActionButton("查看详情", "#315D70", "#45DDFD");
+        bootDiagDetailButton.setOnClickListener(v -> openDiagnosticsActivity(lastBootErrorId));
+        LinearLayout.LayoutParams detailBtnLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        detailBtnLp.leftMargin = dp(8);
+        bootActionRow.addView(bootDiagDetailButton, detailBtnLp);
+
+        bootCopyReportButton = makeBootActionButton("复制报告", "#51476A", "#7D7694");
+        bootCopyReportButton.setOnClickListener(v -> copyDiagnosticsReportToClipboard());
+        LinearLayout.LayoutParams copyBtnLp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(38));
+        copyBtnLp.leftMargin = dp(8);
+        bootActionRow.addView(bootCopyReportButton, copyBtnLp);
 
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            dp(40)
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
         );
         btnLp.topMargin = dp(16);
-        card.addView(bootRetryButton, btnLp);
+        card.addView(bootActionRow, btnLp);
 
         bootUrlView = new TextView(this);
         bootUrlView.setText(START_URL);
@@ -507,11 +613,356 @@ public class MainActivity extends BridgeActivity {
         );
     }
 
+    private Button makeBootActionButton(String text, String fillHex, String strokeHex) {
+        Button btn = new Button(this);
+        btn.setAllCaps(false);
+        btn.setTextColor(Color.WHITE);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        btn.setText(text);
+        GradientDrawable btnBg = new GradientDrawable();
+        btnBg.setColor(Color.parseColor(fillHex));
+        btnBg.setStroke(dp(1), Color.parseColor(strokeHex));
+        btnBg.setCornerRadius(dp(6));
+        btn.setBackground(btnBg);
+        btn.setPadding(dp(12), 0, dp(12), 0);
+        return btn;
+    }
+
+    private void openDiagnosticsActivity(String focusErrorId) {
+        if (diagnosticsLauncher == null) {
+            return;
+        }
+        Intent intent = new Intent(this, NightcordDiagnosticsActivity.class);
+        if (focusErrorId != null && !focusErrorId.isEmpty()) {
+            intent.putExtra(NightcordDiagnosticsActivity.EXTRA_FOCUS_ERROR_ID, focusErrorId);
+        }
+        diagnosticsLauncher.launch(intent);
+    }
+
+    private void checkAppUpdateOnceOnLaunch() {
+        if (appUpdater == null || !appUpdateCheckedThisLaunch.compareAndSet(false, true)) {
+            return;
+        }
+        appUpdateExecutor.execute(() -> {
+            NightcordAppUpdater.UpdateCheckResult result = appUpdater.checkOnceOnLaunch();
+            if (result.updateAvailable && !isFinishing() && !isDestroyed()) {
+                mainHandler.post(() -> presentAppUpdateDialog(result));
+            }
+        });
+    }
+
+    private void presentAppUpdateDialog(NightcordAppUpdater.UpdateCheckResult result) {
+        if (isFinishing() || isDestroyed() || result == null || !result.updateAvailable) {
+            return;
+        }
+        activeAppUpdateResult = result;
+        mandatoryAppUpdateBlocking = result.mandatory;
+        if (appUpdateDialog != null && appUpdateDialog.isShowing()) {
+            appUpdateDialog.dismiss();
+        }
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(20), dp(18), dp(20), dp(16));
+        root.setBackgroundColor(Color.parseColor("#3E365B"));
+
+        TextView titleTv = new TextView(this);
+        titleTv.setText(result.mandatory ? "需要更新 Nightcord" : "发现 Nightcord 新版本");
+        titleTv.setTextColor(Color.WHITE);
+        titleTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f);
+        titleTv.getPaint().setFakeBoldText(true);
+        root.addView(titleTv);
+
+        TextView verTv = new TextView(this);
+        verTv.setText("当前 v" + result.currentVersion + " → 最新 v" + result.latestVersion);
+        verTv.setTextColor(Color.parseColor("#45DDFD"));
+        verTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f);
+        verTv.setPadding(0, dp(6), 0, 0);
+        root.addView(verTv);
+
+        if (result.mandatory) {
+            TextView warnTv = new TextView(this);
+            warnTv.setText("此更新为强制更新（或当前版本低于最低兼容要求 " + result.minimumVersion + "），完成安装前无法跳过。");
+            warnTv.setTextColor(Color.parseColor("#FFD7EA"));
+            warnTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+            warnTv.setPadding(dp(10), dp(8), dp(10), dp(8));
+            GradientDrawable warnBg = new GradientDrawable();
+            warnBg.setColor(Color.parseColor("#4A2945"));
+            warnBg.setStroke(dp(1), Color.parseColor("#FE55A8"));
+            warnBg.setCornerRadius(dp(6));
+            warnTv.setBackground(warnBg);
+            LinearLayout.LayoutParams warnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            );
+            warnLp.topMargin = dp(10);
+            root.addView(warnTv, warnLp);
+        }
+
+        TextView notesLabel = new TextView(this);
+        notesLabel.setText("更新内容");
+        notesLabel.setTextColor(Color.parseColor("#C5BED4"));
+        notesLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        notesLabel.setPadding(0, dp(12), 0, dp(4));
+        root.addView(notesLabel);
+
+        ScrollView notesScroll = new ScrollView(this);
+        TextView notesTv = new TextView(this);
+        notesTv.setText(
+            result.changelog != null && !result.changelog.isEmpty()
+                ? result.changelog
+                : "Nightcord 客户端常规优化与稳定性修复。"
+        );
+        notesTv.setTextColor(Color.parseColor("#EFEBF5"));
+        notesTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        notesTv.setLineSpacing(0f, 1.4f);
+        notesScroll.addView(notesTv);
+        GradientDrawable notesBg = new GradientDrawable();
+        notesBg.setColor(Color.parseColor("#29203B"));
+        notesBg.setStroke(dp(1), Color.parseColor("#5D5578"));
+        notesBg.setCornerRadius(dp(8));
+        notesScroll.setBackground(notesBg);
+        notesScroll.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams notesLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            dp(132)
+        );
+        root.addView(notesScroll, notesLp);
+
+        LinearLayout progressBox = new LinearLayout(this);
+        progressBox.setOrientation(LinearLayout.VERTICAL);
+        progressBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams progBoxLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        progBoxLp.topMargin = dp(12);
+        ProgressBar progressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        progressBar.setMax(100);
+        progressBar.setProgress(0);
+        progressBox.addView(progressBar);
+
+        TextView progressStatusTv = new TextView(this);
+        progressStatusTv.setTextColor(Color.parseColor("#C5BED4"));
+        progressStatusTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        progressStatusTv.setPadding(0, dp(6), 0, 0);
+        progressBox.addView(progressStatusTv);
+        root.addView(progressBox, progBoxLp);
+
+        TextView errTv = new TextView(this);
+        errTv.setTextColor(Color.parseColor("#FFD7EA"));
+        errTv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
+        errTv.setVisibility(View.GONE);
+        errTv.setPadding(0, dp(10), 0, 0);
+        root.addView(errTv);
+
+        LinearLayout btnRow = new LinearLayout(this);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+        btnRow.setGravity(Gravity.END);
+        LinearLayout.LayoutParams btnRowLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        btnRowLp.topMargin = dp(16);
+
+        Button diagBtn = makeBootActionButton("诊断详情", "#51476A", "#7D7694");
+        diagBtn.setVisibility(View.GONE);
+        diagBtn.setOnClickListener(v -> openDiagnosticsActivity(""));
+        LinearLayout.LayoutParams diagLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(38)
+        );
+        diagLp.rightMargin = dp(8);
+        btnRow.addView(diagBtn, diagLp);
+
+        Button laterBtn = makeBootActionButton("稍后更新", "#51476A", "#7D7694");
+        laterBtn.setVisibility(result.mandatory ? View.GONE : View.VISIBLE);
+        LinearLayout.LayoutParams laterLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(38)
+        );
+        laterLp.rightMargin = dp(8);
+        btnRow.addView(laterBtn, laterLp);
+
+        Button updateBtn = makeBootActionButton("立即更新", "#315D70", "#45DDFD");
+        LinearLayout.LayoutParams updateLp = new LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(38)
+        );
+        btnRow.addView(updateBtn, updateLp);
+        root.addView(btnRow, btnRowLp);
+
+        AlertDialog dialog = new AlertDialog.Builder(this, R.style.NightcordPlatformAlertDialog)
+            .setView(root)
+            .setCancelable(!result.mandatory)
+            .create();
+        dialog.setCanceledOnTouchOutside(!result.mandatory);
+
+        laterBtn.setOnClickListener(v -> {
+            if (!result.mandatory) {
+                mandatoryAppUpdateBlocking = false;
+                dialog.dismiss();
+            }
+        });
+
+        updateBtn.setOnClickListener(v -> {
+            if (pendingInstallApkFile != null && pendingInstallApkFile.isFile()) {
+                triggerApkSystemInstaller(pendingInstallApkFile);
+                return;
+            }
+            updateBtn.setEnabled(false);
+            laterBtn.setEnabled(false);
+            diagBtn.setVisibility(View.GONE);
+            errTv.setVisibility(View.GONE);
+            progressBox.setVisibility(View.VISIBLE);
+            progressBar.setIndeterminate(true);
+            progressStatusTv.setText("正在连接下载源并准备 APK 安装包…");
+
+            appUpdateExecutor.execute(() -> {
+                try {
+                    File apkFile = appUpdater.downloadAndVerifyApk(result, (downloaded, total, percent) ->
+                        mainHandler.post(() -> {
+                            if (isFinishing() || isDestroyed()) {
+                                return;
+                            }
+                            if (percent >= 0) {
+                                progressBar.setIndeterminate(false);
+                                progressBar.setProgress(Math.min(100, percent));
+                                double mbDone = downloaded / (1024.0 * 1024.0);
+                                double mbTotal = total / (1024.0 * 1024.0);
+                                progressStatusTv.setText(String.format(
+                                    Locale.US,
+                                    "正在下载更新 (%.1f / %.1f MB · %d%%)…",
+                                    mbDone,
+                                    mbTotal,
+                                    percent
+                                ));
+                            } else {
+                                progressBar.setIndeterminate(true);
+                                double mbDone = downloaded / (1024.0 * 1024.0);
+                                progressStatusTv.setText(String.format(Locale.US, "正在下载更新 (%.1f MB)…", mbDone));
+                            }
+                        })
+                    );
+
+                    mainHandler.post(() -> {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        progressBar.setIndeterminate(false);
+                        progressBar.setProgress(100);
+                        progressStatusTv.setText("SHA-256 校验通过，正在调起系统安装器…");
+                        updateBtn.setEnabled(true);
+                        updateBtn.setText("重新安装");
+                        if (!result.mandatory) {
+                            laterBtn.setEnabled(true);
+                        }
+                        triggerApkSystemInstaller(apkFile);
+                    });
+                } catch (Exception e) {
+                    mainHandler.post(() -> {
+                        if (isFinishing() || isDestroyed()) {
+                            return;
+                        }
+                        progressBox.setVisibility(View.GONE);
+                        errTv.setText("更新失败: " + (e.getMessage() != null ? e.getMessage() : "网络或校验异常"));
+                        errTv.setVisibility(View.VISIBLE);
+                        diagBtn.setVisibility(View.VISIBLE);
+                        updateBtn.setEnabled(true);
+                        updateBtn.setText("重试更新");
+                        if (!result.mandatory) {
+                            laterBtn.setEnabled(true);
+                        }
+                    });
+                }
+            });
+        });
+
+        appUpdateDialog = dialog;
+        dialog.show();
+    }
+
+    private void triggerApkSystemInstaller(File apkFile) {
+        if (apkFile == null || !apkFile.isFile()) {
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !getPackageManager().canRequestPackageInstalls()) {
+            pendingInstallApkFile = apkFile;
+            Toast.makeText(this, "请允许 Nightcord 安装未知来源更新包", Toast.LENGTH_LONG).show();
+            try {
+                Intent permIntent = new Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:" + getPackageName())
+                );
+                unknownSourcesSettingsOrLaunch(permIntent);
+            } catch (Exception e) {
+                diagnostics.recordException(
+                    "APP_UPDATE_INSTALL_FAILED",
+                    NightcordDiagnostics.SEV_ERROR,
+                    "AppUpdater",
+                    "打开未知来源安装权限页面失败",
+                    e.getMessage(),
+                    e,
+                    "",
+                    0,
+                    "",
+                    "",
+                    null
+                );
+            }
+            return;
+        }
+
+        try {
+            Uri apkUri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", apkFile);
+            Intent installIntent = new Intent(Intent.ACTION_VIEW);
+            installIntent.setDataAndType(apkUri, "application/vnd.android.package-archive");
+            installIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(installIntent);
+            if (!mandatoryAppUpdateBlocking && appUpdateDialog != null && appUpdateDialog.isShowing()) {
+                appUpdateDialog.dismiss();
+            }
+        } catch (Exception e) {
+            diagnostics.recordException(
+                "APP_UPDATE_INSTALL_FAILED",
+                NightcordDiagnostics.SEV_ERROR,
+                "AppUpdater",
+                "调用 Android 系统安装包安装器失败",
+                e.getMessage(),
+                e,
+                "",
+                0,
+                "",
+                "",
+                null
+            );
+            Toast.makeText(this, "无法启动系统安装器，请检查安装权限或诊断中心详情。", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void unknownSourcesSettingsOrLaunch(Intent permIntent) {
+        if (unknownSourcesLauncher != null) {
+            unknownSourcesLauncher.launch(permIntent);
+        } else {
+            startActivity(permIntent);
+        }
+    }
+
+    private void copyDiagnosticsReportToClipboard() {
+        String text = diagnostics.buildFullDiagnosticsReportText(cacheManager.getVersionInventoryJson());
+        ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(ClipData.newPlainText("Nightcord Diagnostics", text));
+            Toast.makeText(this, "诊断报告已复制到剪贴板", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void startCacheSync() {
         if (!syncInFlight.compareAndSet(false, true)) {
             return;
         }
-        mainHandler.removeCallbacks(fallbackHideRunnable);
+        mainHandler.removeCallbacks(startupTimeoutRunnable);
+        lastBootErrorId = "";
         mainHandler.post(() -> {
             if (bootOverlay != null) {
                 bootOverlay.animate().cancel();
@@ -519,8 +970,8 @@ public class MainActivity extends BridgeActivity {
                 bootOverlay.setVisibility(View.VISIBLE);
                 bootOverlay.bringToFront();
             }
-            if (bootRetryButton != null) {
-                bootRetryButton.setVisibility(View.GONE);
+            if (bootActionRow != null) {
+                bootActionRow.setVisibility(View.GONE);
             }
             applyBootProgressUi(
                 new NightcordWebCacheManager.ProgressInfo(
@@ -538,6 +989,23 @@ public class MainActivity extends BridgeActivity {
                     mainHandler.post(() -> applyBootProgressUi(progress))
                 );
                 mainHandler.post(() -> onCacheSyncFinished(result));
+            } catch (Throwable t) {
+                String errId = diagnostics.recordException(
+                    "CACHE_SYNC_UNEXPECTED_ERROR",
+                    NightcordDiagnostics.SEV_FATAL,
+                    "WebCache",
+                    "启动资源检查发生异常",
+                    "初始化或同步网页缓存时发生未预期异常: " + t.getMessage(),
+                    t,
+                    NightcordWebCacheManager.VERSION_MANIFEST_URL,
+                    0,
+                    "",
+                    "",
+                    null
+                );
+                mainHandler.post(() ->
+                    showBootFatalError(errId, "启动资源初始化失败", String.valueOf(t.getMessage()))
+                );
             } finally {
                 syncInFlight.set(false);
             }
@@ -546,34 +1014,24 @@ public class MainActivity extends BridgeActivity {
 
     private void onCacheSyncFinished(NightcordWebCacheManager.SyncResult result) {
         if (!result.canEnterApp) {
+            lastBootErrorId = result.errorId != null ? result.errorId : "";
             applyBootProgressUi(
                 new NightcordWebCacheManager.ProgressInfo(result.status, 0, 0, -1)
             );
-            if (bootRetryButton != null) {
-                bootRetryButton.setVisibility(View.VISIBLE);
+            if (bootActionRow != null) {
+                bootActionRow.setVisibility(View.VISIBLE);
             }
             return;
         }
 
         if (bootUrlView != null) {
-            bootUrlView.setText(
-                result.remoteVersion != null && !result.remoteVersion.isEmpty()
-                    ? START_URL + "  ·  v" + result.remoteVersion
-                    : START_URL
-            );
+            String srcLabel = NightcordDiagnostics.formatResourceSourceLabel(result.resourceSource);
+            String ver = result.remoteVersion != null && !result.remoteVersion.isEmpty() ? "v" + result.remoteVersion : "";
+            bootUrlView.setText(START_URL + (ver.isEmpty() ? "" : " · " + ver) + " · " + srcLabel);
         }
 
         long delayMs = result.status == NightcordWebCacheManager.Status.UPDATE_COMPLETE ? 160L : 0L;
-        Runnable loadStartUrl = () -> {
-            WebView webView = bridge != null ? bridge.getWebView() : null;
-            if (webView == null || isFinishing() || isDestroyed()) {
-                return;
-            }
-            appPageLoaded.set(false);
-            webView.loadUrl(START_URL);
-            mainHandler.removeCallbacks(fallbackHideRunnable);
-            mainHandler.postDelayed(fallbackHideRunnable, 5500L);
-        };
+        Runnable loadStartUrl = () -> loadActiveWebBundleIntoView();
         if (delayMs == 0L) {
             loadStartUrl.run();
         } else {
@@ -581,29 +1039,161 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private void loadActiveWebBundleIntoView() {
+        WebView webView = bridge != null ? bridge.getWebView() : null;
+        if (webView == null || isFinishing() || isDestroyed()) {
+            return;
+        }
+        appPageLoaded.set(false);
+        diagnostics.recordRunLog(
+            NightcordDiagnostics.SEV_INFO,
+            "webview_load",
+            "开始加载网页资源: v" + cacheManager.getActiveWebVersion() + " (" + cacheManager.getActiveResourceSource() + ")"
+        );
+        webView.loadUrl(START_URL);
+        mainHandler.removeCallbacks(startupTimeoutRunnable);
+        mainHandler.postDelayed(startupTimeoutRunnable, STARTUP_RENDER_TIMEOUT_MS);
+    }
+
     private void waitForWebUiPaintedAndHide(WebView webView, int attempt) {
         if (appPageLoaded.get() || webView == null || isFinishing() || isDestroyed()) {
             return;
         }
         webView.evaluateJavascript(
-            "(function(){var r=document.getElementById('root');return !!(r&&r.childElementCount>0&&document.readyState!=='loading');})()",
+            "(function(){try{" +
+            "var r=document.getElementById('root');" +
+            "if(!r||document.readyState==='loading'){return JSON.stringify({ready:false,reason:'dom_loading'});}" +
+            "var rect=r.getBoundingClientRect();" +
+            "var hasChildren=r.childElementCount>0;" +
+            "var hasText=(r.innerText||'').trim().length>0;" +
+            "var hasUiNode=!!r.querySelector('canvas,svg,input,textarea,button,img,video,audio');" +
+            "var ready=!!(hasChildren&&rect.width>0&&rect.height>0&&(hasText||hasUiNode)&&!window.__ncLastFatalReactError);" +
+            "return JSON.stringify({ready:ready,childCount:r.childElementCount,w:rect.width,h:rect.height,fatalError:window.__ncLastFatalReactError||''});" +
+            "}catch(e){return JSON.stringify({ready:false,reason:String(e)});}})()",
             value -> {
                 if (appPageLoaded.get() || isFinishing() || isDestroyed()) {
                     return;
                 }
-                if ("true".equals(value)) {
-                    webView.postDelayed(this::hideBootOverlayIfReady, 50L);
-                } else if (attempt < 75) {
-                    mainHandler.postDelayed(() -> waitForWebUiPaintedAndHide(webView, attempt + 1), 60L);
-                } else {
-                    hideBootOverlayIfReady();
+                boolean ready = false;
+                String fatalReactErr = "";
+                try {
+                    if (value != null && !value.equals("null")) {
+                        String rawJson = value.startsWith("\"") ? new org.json.JSONTokener(value).nextValue().toString() : value;
+                        org.json.JSONObject obj = new org.json.JSONObject(rawJson);
+                        ready = obj.optBoolean("ready", false);
+                        fatalReactErr = obj.optString("fatalError", "");
+                    }
+                } catch (Exception ignored) {
+                }
+
+                if (ready) {
+                    diagnostics.recordRunLog(
+                        NightcordDiagnostics.SEV_INFO,
+                        "render_ready",
+                        "React 挂载及首屏渲染完成，关闭启动遮罩"
+                    );
+                    webView.postDelayed(this::hideBootOverlayIfReady, 60L);
+                } else if (!fatalReactErr.isEmpty()) {
+                    handleStartupRenderFailure("REACT_RENDER_CRASH", "前端组件渲染崩溃", fatalReactErr);
+                } else if (attempt < 150) {
+                    mainHandler.postDelayed(() -> waitForWebUiPaintedAndHide(webView, attempt + 1), 80L);
                 }
             }
         );
     }
 
+    private void handleStartupRenderTimeout() {
+        if (appPageLoaded.get() || isFinishing() || isDestroyed()) {
+            return;
+        }
+        handleStartupRenderFailure(
+            "STARTUP_RENDER_TIMEOUT",
+            "网页首屏渲染超时 (" + (STARTUP_RENDER_TIMEOUT_MS / 1000) + "s)",
+            "WebView 未能在规定时间内完成 Nightcord 界面挂载或渲染（已主动拦截空白/紫屏直接展示）。"
+        );
+    }
+
+    private void handleStartupRenderFailure(String type, String title, String reason) {
+        if (appPageLoaded.get() || isFinishing() || isDestroyed()) {
+            return;
+        }
+        mainHandler.removeCallbacks(startupTimeoutRunnable);
+        String errId = diagnostics.recordException(
+            type,
+            NightcordDiagnostics.SEV_FATAL,
+            "StartupRender",
+            title,
+            reason,
+            null,
+            START_URL,
+            0,
+            "",
+            "",
+            null
+        );
+
+        // Attempt one clean automatic failover to historical cache or APK builtin when Tier 1 fails to mount
+        if (
+            failoverUsedThisAttempt.compareAndSet(false, true) &&
+            NightcordWebCacheManager.SOURCE_ONLINE_CACHE.equals(cacheManager.getActiveResourceSource())
+        ) {
+            cacheExecutor.execute(() -> {
+                NightcordWebCacheManager.SyncResult failoverResult = cacheManager.activateFailoverSource(title + ": " + reason);
+                mainHandler.post(() -> {
+                    if (failoverResult != null && failoverResult.canEnterApp) {
+                        if (bootDetailView != null) {
+                            bootDetailView.setText("当前缓存页面启动异常，正在自动切换至备用版本并重新加载…");
+                        }
+                        if (bootUrlView != null) {
+                            bootUrlView.setText(
+                                START_URL + " · v" + failoverResult.remoteVersion + " · " +
+                                NightcordDiagnostics.formatResourceSourceLabel(failoverResult.resourceSource)
+                            );
+                        }
+                        loadActiveWebBundleIntoView();
+                    } else {
+                        showBootFatalError(errId, title, reason);
+                    }
+                });
+            });
+            return;
+        }
+
+        showBootFatalError(errId, title, reason);
+    }
+
+    private void showBootFatalError(String errorId, String title, String detail) {
+        mainHandler.removeCallbacks(startupTimeoutRunnable);
+        stopIndeterminateAnimation();
+        if (errorId != null && !errorId.isEmpty()) {
+            lastBootErrorId = errorId;
+        }
+        if (bootOverlay != null) {
+            bootOverlay.animate().cancel();
+            bootOverlay.setAlpha(1f);
+            bootOverlay.setVisibility(View.VISIBLE);
+            bootOverlay.bringToFront();
+        }
+        if (bootProgressSection != null) {
+            bootProgressSection.setVisibility(View.GONE);
+        }
+        if (bootTitleView != null) {
+            bootTitleView.setText(title != null && !title.isEmpty() ? title : "页面加载失败");
+        }
+        if (bootDetailView != null) {
+            bootDetailView.setText(
+                (detail != null && !detail.isEmpty() ? detail : "网页未能正常渲染，请查看诊断详情或尝试重新加载。") +
+                "\n当前来源: " + NightcordDiagnostics.formatResourceSourceLabel(cacheManager.getActiveResourceSource()) +
+                " (Web v" + cacheManager.getActiveWebVersion() + ")"
+            );
+        }
+        if (bootActionRow != null) {
+            bootActionRow.setVisibility(View.VISIBLE);
+        }
+    }
+
     private void hideBootOverlayIfReady() {
-        mainHandler.removeCallbacks(fallbackHideRunnable);
+        mainHandler.removeCallbacks(startupTimeoutRunnable);
         if (bootOverlay != null && appPageLoaded.compareAndSet(false, true)) {
             stopIndeterminateAnimation();
             bootOverlay
@@ -762,18 +1352,23 @@ public class MainActivity extends BridgeActivity {
                     break;
                 case OFFLINE_USING_CACHED:
                     title = "当前离线，正在使用本地版本";
-                    detail = "离线状态下已安全载入上次完整校验通过的版本。";
-                    taskLabel = "离线缓存就绪";
+                    detail = "将直接加载上次完整校验通过的本地网页版本。";
+                    taskLabel = "离线本地就绪";
+                    break;
+                case OFFLINE_USING_BUILTIN:
+                    title = "当前离线，正在使用内置网页";
+                    detail = "已通过 SHA-256 校验安全载入 APK 内置网页版本。";
+                    taskLabel = "内置快照就绪";
                     break;
                 case UPDATE_FAILED_FALLBACK:
-                    title = "更新失败，继续使用上次版本";
-                    detail = "新版本未完整获取，已自动回退到上次可用缓存。";
+                    title = "更新失败，继续使用可用版本";
+                    detail = "新版本未完整获取，已自动回退到已验证的可用本地或内置版本。";
                     taskLabel = "已安全回退";
                     break;
                 case FIRST_BOOT_OFFLINE:
                 default:
-                    title = "首次启动需要联网";
-                    detail = "尚未保存完整离线网页版本。请连接网络完成首次资源下载与校验后重试。";
+                    title = "无法加载本地或内置资源";
+                    detail = "请检查网络连接并重试，或打开诊断中心查看详细记录。";
                     taskLabel = "";
                     break;
             }
@@ -809,15 +1404,20 @@ public class MainActivity extends BridgeActivity {
                     detail = "前回の検証済みバージョンをローカルから読み込みます。";
                     taskLabel = "キャッシュ使用中";
                     break;
+                case OFFLINE_USING_BUILTIN:
+                    title = "オフライン・内蔵 Web を使用中";
+                    detail = "APK に内蔵された検証済み Web スナップショットを読み込みます。";
+                    taskLabel = "内蔵リソース準備完了";
+                    break;
                 case UPDATE_FAILED_FALLBACK:
-                    title = "更新失敗・前回のバージョンで続行";
-                    detail = "新バージョンの取得に失敗したため、前回のキャッシュを維持します。";
+                    title = "更新失敗・利用可能なバージョンで続行";
+                    detail = "新バージョンの取得に失敗したため、検証済みのローカル/内蔵版を使用します。";
                     taskLabel = "フォールバック完了";
                     break;
                 case FIRST_BOOT_OFFLINE:
                 default:
-                    title = "初回起動時はインターネット接続が必要です";
-                    detail = "完全なオフラインデータ未保存のため起動できません。接続後に再試行してください。";
+                    title = "起動可能なリソースが見つかりません";
+                    detail = "ネットワークに接続して再試行するか、診断センターで詳細を確認してください。";
                     taskLabel = "";
                     break;
             }
@@ -853,15 +1453,20 @@ public class MainActivity extends BridgeActivity {
                     detail = "Loading your last complete verified Nightcord bundle.";
                     taskLabel = "Cached bundle ready";
                     break;
+                case OFFLINE_USING_BUILTIN:
+                    title = "Offline — using built-in web";
+                    detail = "Loading the SHA-256 verified web snapshot bundled in this APK.";
+                    taskLabel = "Built-in bundle ready";
+                    break;
                 case UPDATE_FAILED_FALLBACK:
-                    title = "Update failed — using previous version";
-                    detail = "Incomplete update discarded; keeping your last working version.";
+                    title = "Update failed — using safe fallback";
+                    detail = "Incomplete update discarded; using verified cached or built-in version.";
                     taskLabel = "Restored fallback";
                     break;
                 case FIRST_BOOT_OFFLINE:
                 default:
-                    title = "Internet Required on First Launch";
-                    detail = "Connect to download and verify Nightcord once before using offline mode.";
+                    title = "Unable to load web bundle";
+                    detail = "Connect to the internet and retry, or open Diagnostics for details.";
                     taskLabel = "";
                     break;
             }
@@ -874,8 +1479,8 @@ public class MainActivity extends BridgeActivity {
         if (bootProgressSection != null) {
             bootProgressSection.setVisibility(isOfflineBlock ? View.GONE : View.VISIBLE);
         }
-        if (bootRetryButton != null) {
-            bootRetryButton.setVisibility(isOfflineBlock ? View.VISIBLE : View.GONE);
+        if (bootActionRow != null) {
+            bootActionRow.setVisibility(isOfflineBlock ? View.VISIBLE : View.GONE);
         }
         if (isOfflineBlock) {
             stopIndeterminateAnimation();
@@ -937,8 +1542,11 @@ public class MainActivity extends BridgeActivity {
             new OnBackPressedCallback(true) {
                 @Override
                 public void handleOnBackPressed() {
+                    if (mandatoryAppUpdateBlocking) {
+                        return;
+                    }
                     WebView webView = bridge != null ? bridge.getWebView() : null;
-                    if (webView != null && webView.canGoBack() && cacheManager.hasVerifiedLocalVersion()) {
+                    if (appPageLoaded.get() && webView != null && webView.canGoBack() && cacheManager.hasVerifiedLocalVersion()) {
                         webView.goBack();
                     } else {
                         setEnabled(false);
@@ -1059,13 +1667,17 @@ public class MainActivity extends BridgeActivity {
 
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-            if (request != null && "GET".equalsIgnoreCase(request.getMethod())) {
-                WebResourceResponse cached = cacheManager.resolveCachedResponse(
-                    request.getUrl(),
-                    request.getRequestHeaders()
-                );
-                if (cached != null) {
-                    return cached;
+            if (request != null) {
+                String method = request.getMethod();
+                if ("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method) || "OPTIONS".equalsIgnoreCase(method)) {
+                    WebResourceResponse cached = cacheManager.resolveCachedResponse(
+                        request.getUrl(),
+                        request.getRequestHeaders(),
+                        method
+                    );
+                    if (cached != null) {
+                        return cached;
+                    }
                 }
             }
             return super.shouldInterceptRequest(view, request);
@@ -1099,9 +1711,18 @@ public class MainActivity extends BridgeActivity {
         }
 
         @Override
+        public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+            super.onPageStarted(view, url, favicon);
+            if (url != null && isTrustedNightcordUri(Uri.parse(url))) {
+                injectRuntimeDiagnosticsMonitor(view);
+            }
+        }
+
+        @Override
         public void onPageCommitVisible(WebView view, String url) {
             super.onPageCommitVisible(view, url);
             if (url != null && isTrustedNightcordUri(Uri.parse(url))) {
+                injectRuntimeDiagnosticsMonitor(view);
                 injectBlobDownloadShim(view);
                 injectAndroidInputCompatShim(view);
             }
@@ -1111,10 +1732,134 @@ public class MainActivity extends BridgeActivity {
         public void onPageFinished(WebView view, String url) {
             super.onPageFinished(view, url);
             if (url != null && isTrustedNightcordUri(Uri.parse(url))) {
+                injectRuntimeDiagnosticsMonitor(view);
                 injectBlobDownloadShim(view);
                 injectAndroidInputCompatShim(view);
                 waitForWebUiPaintedAndHide(view, 0);
             }
+        }
+
+        @Override
+        public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+            super.onReceivedError(view, request, error);
+            if (request == null || error == null) {
+                return;
+            }
+            Uri uri = request.getUrl();
+            String urlStr = uri != null ? uri.toString() : "";
+            int code = error.getErrorCode();
+            String desc = error.getDescription() != null ? error.getDescription().toString() : "WebResourceError";
+            boolean isMain = request.isForMainFrame();
+            String errId = diagnostics.recordError(
+                isMain ? "WEBVIEW_MAIN_FRAME_ERROR" : "WEBVIEW_SUBRESOURCE_ERROR",
+                isMain ? NightcordDiagnostics.SEV_FATAL : NightcordDiagnostics.SEV_WARN,
+                "WebView",
+                isMain ? "网页主文档加载失败" : "网页子资源加载失败",
+                desc + " (code=" + code + ")",
+                "",
+                "",
+                urlStr,
+                desc,
+                urlStr,
+                0,
+                request.getMethod() + " " + urlStr,
+                "",
+                null
+            );
+            if (isMain) {
+                mainHandler.post(() -> handleStartupRenderFailure("WEBVIEW_MAIN_FRAME_ERROR", "网页加载失败 (" + code + ")", desc));
+            } else {
+                lastBootErrorId = errId;
+            }
+        }
+
+        @Override
+        public void onReceivedHttpError(WebView view, WebResourceRequest request, WebResourceResponse errorResponse) {
+            super.onReceivedHttpError(view, request, errorResponse);
+            if (request == null || errorResponse == null) {
+                return;
+            }
+            int status = errorResponse.getStatusCode();
+            Uri uri = request.getUrl();
+            String urlStr = uri != null ? uri.toString() : "";
+            boolean isMain = request.isForMainFrame();
+            diagnostics.recordError(
+                isMain ? "WEBVIEW_HTTP_ERROR" : "WEBVIEW_ASSET_HTTP_ERROR",
+                isMain ? NightcordDiagnostics.SEV_FATAL : NightcordDiagnostics.SEV_WARN,
+                "WebViewHTTP",
+                isMain ? "网页主文档返回 HTTP " + status : "资源请求返回 HTTP " + status,
+                errorResponse.getReasonPhrase(),
+                "",
+                "",
+                urlStr,
+                "HTTP " + status + " " + errorResponse.getReasonPhrase(),
+                urlStr,
+                status,
+                request.getMethod() + " " + urlStr,
+                "",
+                null
+            );
+            if (isMain) {
+                mainHandler.post(() -> handleStartupRenderFailure("WEBVIEW_HTTP_ERROR", "网页返回 HTTP " + status, urlStr));
+            }
+        }
+
+        @Override
+        public void onReceivedSslError(WebView view, SslErrorHandler handler, SslError error) {
+            if (handler != null) {
+                handler.cancel();
+            }
+            String urlStr = error != null ? error.getUrl() : "";
+            int primaryError = error != null ? error.getPrimaryError() : -1;
+            diagnostics.recordError(
+                "WEBVIEW_SSL_ERROR",
+                NightcordDiagnostics.SEV_FATAL,
+                "WebViewSecurity",
+                "HTTPS 证书校验失败",
+                "已拦截不安全 TLS 连接 (primaryError=" + primaryError + ")",
+                "",
+                "",
+                urlStr,
+                error != null ? error.toString() : "SslError",
+                urlStr,
+                0,
+                "",
+                "",
+                null
+            );
+            mainHandler.post(() -> handleStartupRenderFailure("WEBVIEW_SSL_ERROR", "安全证书验证失败", urlStr));
+        }
+
+        @Override
+        public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            boolean didCrash = detail != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail.didCrash();
+            String errId = diagnostics.recordError(
+                "WEBVIEW_RENDER_PROCESS_GONE",
+                NightcordDiagnostics.SEV_FATAL,
+                "WebViewRenderer",
+                didCrash ? "WebView 渲染进程崩溃" : "WebView 渲染进程被系统回收",
+                "渲染内核意外退出，已捕获并阻止白屏/紫屏挂死。",
+                "",
+                "",
+                "Chromium Renderer",
+                "didCrash=" + didCrash,
+                START_URL,
+                0,
+                "",
+                "",
+                null
+            );
+            lastBootErrorId = errId;
+            renderProcessCrashed.set(true);
+            mainHandler.post(() -> {
+                appPageLoaded.set(false);
+                showBootFatalError(
+                    errId,
+                    didCrash ? "网页渲染进程崩溃" : "网页进程被系统回收",
+                    "请查看诊断详情或点击重试重新启动 Nightcord。"
+                );
+            });
+            return true;
         }
     }
 
@@ -2087,6 +2832,139 @@ public class MainActivity extends BridgeActivity {
             } catch (IOException ignored) {
             }
             deleteFileQuietly(pending.tempFile);
+        }
+    }
+
+    private void injectRuntimeDiagnosticsMonitor(WebView view) {
+        if (view == null || bridgeToken == null) {
+            return;
+        }
+        String quotedToken = org.json.JSONObject.quote(bridgeToken);
+        String js =
+            "(function(){" +
+            "if(window.__ncDiagMonitorInstalled){return;}" +
+            "window.__ncDiagMonitorInstalled=true;" +
+            "var TOKEN=" + quotedToken + ";" +
+            "var diag=window.__nightcordDiagnostics;" +
+            "if(!diag){return;}" +
+            "function safeStr(v){try{return String(v==null?'':v);}catch(e){return '';}}" +
+            "function rootEmpty(){try{var r=document.getElementById('root');return !r||r.childElementCount===0;}catch(e){return false;}}" +
+            "function report(type,sev,mod,title,msg,loc,stack,url,httpStatus){" +
+            "try{diag.reportWebError(TOKEN,safeStr(type),safeStr(sev),safeStr(mod),safeStr(title),safeStr(msg),safeStr(loc),safeStr(stack),safeStr(url),Number(httpStatus)||0);}catch(e){}" +
+            "}" +
+            "window.__nightcordOpenDiagnostics=function(){try{diag.openDiagnostics(TOKEN);}catch(e){}};" +
+            "window.__ncReportReactError=function(err,info){" +
+            "var m=safeStr(err&&err.message?err.message:err);" +
+            "var s=safeStr((err&&err.stack?err.stack:'')+(info&&info.componentStack?'\\n'+info.componentStack:''));" +
+            "window.__ncLastFatalReactError=m;" +
+            "report('REACT_RENDER_ERROR','FATAL','React', 'React 组件渲染异常', m, '', s, location.href, 0);" +
+            "};" +
+            "window.addEventListener('error',function(ev){" +
+            "try{" +
+            "var t=ev&&ev.target;" +
+            "if(t&&t!==window&&t.tagName){" +
+            "var tag=t.tagName.toUpperCase();" +
+            "if(tag==='SCRIPT'||tag==='LINK'||tag==='IMG'||tag==='VIDEO'||tag==='AUDIO'){" +
+            "var assetUrl=t.src||t.href||'';" +
+            "var isCritical=(tag==='SCRIPT'||tag==='LINK');" +
+            "if(isCritical&&rootEmpty()){window.__ncLastFatalReactError='核心资源加载失败: '+assetUrl;}" +
+            "report('WEB_RESOURCE_LOAD_ERROR',isCritical?'ERROR':'WARN','WebResource','静态资源加载失败 ('+tag+')','加载资源失败: '+assetUrl,location.href,'',assetUrl,0);" +
+            "return;" +
+            "}" +
+            "}" +
+            "var msg=safeStr(ev&&ev.message?ev.message:'JavaScript Runtime Error');" +
+            "var loc=safeStr((ev&&ev.filename?ev.filename:'')+(ev&&ev.lineno?':'+ev.lineno:'')+(ev&&ev.colno?':'+ev.colno:''));" +
+            "var stk=safeStr(ev&&ev.error&&ev.error.stack?ev.error.stack:'');" +
+            "if(rootEmpty()){window.__ncLastFatalReactError=msg;}" +
+            "report('JS_UNCAUGHT_ERROR',rootEmpty()?'FATAL':'ERROR','JavaScript','前端脚本未捕获异常',msg,loc,stk,location.href,0);" +
+            "}catch(e){}" +
+            "},true);" +
+            "window.addEventListener('unhandledrejection',function(ev){" +
+            "try{" +
+            "var r=ev?ev.reason:null;" +
+            "var msg=safeStr(r&&r.message?r.message:r||'Unhandled Promise Rejection');" +
+            "var stk=safeStr(r&&r.stack?r.stack:'');" +
+            "if(rootEmpty()){window.__ncLastFatalReactError=msg;}" +
+            "report('JS_UNHANDLED_REJECTION',rootEmpty()?'FATAL':'ERROR','JavaScript','未处理的 Promise 异常',msg,location.href,stk,location.href,0);" +
+            "}catch(e){}" +
+            "});" +
+            "if(typeof window.fetch==='function'){" +
+            "var origFetch=window.fetch.bind(window);" +
+            "window.fetch=function(input,init){" +
+            "var reqUrl=(typeof input==='string')?input:(input&&input.url?input.url:'');" +
+            "return origFetch(input,init).then(function(resp){" +
+            "if(resp&&!resp.ok){" +
+            "report('WEB_FETCH_HTTP_ERROR',resp.status>=500?'ERROR':'WARN','WebNetwork','网络请求返回 HTTP '+resp.status,reqUrl+' -> HTTP '+resp.status,location.href,'',reqUrl,resp.status);" +
+            "}" +
+            "return resp;" +
+            "},function(err){" +
+            "report('WEB_FETCH_NETWORK_ERROR','WARN','WebNetwork','网络请求异常',reqUrl+' -> '+safeStr(err&&err.message?err.message:err),location.href,safeStr(err&&err.stack?err.stack:''),reqUrl,0);" +
+            "throw err;" +
+            "});" +
+            "};" +
+            "}" +
+            "})();";
+        view.evaluateJavascript(js, null);
+    }
+
+    private class NightcordDiagnosticsBridge {
+
+        private boolean authorize(String token) {
+            if (token == null || bridgeToken == null) {
+                return false;
+            }
+            if (!MessageDigest.isEqual(
+                token.getBytes(java.nio.charset.StandardCharsets.UTF_8),
+                bridgeToken.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+            )) {
+                return false;
+            }
+            return isWebViewCurrentlyOnTrustedOrigin();
+        }
+
+        @JavascriptInterface
+        public void reportWebError(
+            String token,
+            String type,
+            String severity,
+            String module,
+            String title,
+            String message,
+            String location,
+            String stackTrace,
+            String url,
+            int httpStatus
+        ) {
+            if (!authorize(token) || diagnostics == null) {
+                return;
+            }
+            diagnostics.recordError(
+                type,
+                severity,
+                module,
+                title,
+                message,
+                "",
+                stackTrace,
+                location,
+                message,
+                url,
+                httpStatus,
+                "",
+                "",
+                null
+            );
+            if (NightcordDiagnostics.SEV_FATAL.equals(severity) && !appPageLoaded.get()) {
+                mainHandler.post(() -> handleStartupRenderFailure(type, title, message));
+            }
+        }
+
+        @JavascriptInterface
+        public void openDiagnostics(String token) {
+            if (!authorize(token)) {
+                return;
+            }
+            mainHandler.post(() -> openDiagnosticsActivity(lastBootErrorId));
         }
     }
 }

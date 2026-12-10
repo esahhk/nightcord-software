@@ -34,7 +34,14 @@ const requiredPaths = [
   'clients/android/android/keystore.properties.example',
   'clients/android/android/app/src/main/AndroidManifest.xml',
   'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/MainActivity.java',
+  'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordAppUpdater.java',
   'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordWebCacheManager.java',
+  'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordDiagnostics.java',
+  'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordDiagnosticsActivity.java',
+  'clients/android/android/app/src/main/res/xml/shortcuts.xml',
+  'clients/android/android/app/src/test/java/xyz/esahhk/nightcord/NightcordAppUpdaterTest.java',
+  'clients/android/android/app/src/test/java/xyz/esahhk/nightcord/NightcordDiagnosticsTest.java',
+  'clients/android/android/app/src/test/java/xyz/esahhk/nightcord/NightcordWebCacheManagerTest.java',
   'clients/ios/package.json',
   'clients/ios/capacitor.config.ts',
   'clients/ios/tsconfig.json',
@@ -43,20 +50,29 @@ const requiredPaths = [
   'clients/ios/ios/App/App/Info.plist',
   'clients/ios/ios/App/App/SceneDelegate.swift',
   'clients/ios/ios/App/App/MainViewController.swift',
+  'clients/ios/ios/App/App/NightcordAppUpdater.swift',
   'clients/ios/ios/App/App/NightcordWebCacheManager.swift',
   'clients/ios/ios/App/App/Base.lproj/Main.storyboard',
   'clients/ios/ios/App/App/Base.lproj/LaunchScreen.storyboard',
   'clients/ios/ios/App/App/Assets.xcassets/AppIcon.appiconset/AppIcon-512@2x.png',
   'clients/desktop/package.json',
   'clients/desktop/dist/index.html',
+  'clients/desktop/dist/update.html',
   'clients/desktop/src-tauri/Cargo.toml',
   'clients/desktop/src-tauri/tauri.conf.json',
   'clients/desktop/src-tauri/capabilities/default.json',
   'clients/desktop/src-tauri/src/lib.rs',
+  'clients/desktop/src-tauri/src/app_updater.rs',
   'clients/desktop/src-tauri/src/cache.rs',
   'clients/shared/offline-bundle-core.mjs',
   'clients/shared/offline-bundle-core.test.mjs',
+  'clients/shared/android-upgrade.test.mjs',
+  'clients/shared/app-updater-core.mjs',
+  'clients/shared/app-updater-core.test.mjs',
+  'clients/shared/update-manifest.mjs',
+  'clients/shared/prepare-android-builtin.mjs',
   'clients/shared/dev-preview.mjs',
+  'update.json',
   '.github/workflows/release-clients.yml',
 ];
 for (const rel of requiredPaths) {
@@ -95,6 +111,7 @@ assert(rustLib.includes('download_dir()'), 'Desktop client must normalize relati
 const manifestXml = fs.readFileSync(path.join(ROOT, 'clients/android/android/app/src/main/AndroidManifest.xml'), 'utf8');
 assert(manifestXml.includes('android:allowBackup="false"'), 'AndroidManifest must disable allowBackup');
 assert(manifestXml.includes('android:usesCleartextTraffic="false"'), 'AndroidManifest must disable cleartext traffic');
+assert(manifestXml.includes('NightcordDiagnosticsActivity'), 'AndroidManifest must declare NightcordDiagnosticsActivity');
 
 const androidStyles = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/src/main/res/values/styles.xml'),
@@ -118,6 +135,9 @@ const androidCache = fs.readFileSync(
 );
 assert(androidCache.includes(EXPECTED_VERSION_URL), 'Android NightcordWebCacheManager must check GitHub version.json first');
 assert(androidCache.includes('USING_LOCAL_VERSION'), 'Android cache manager must skip downloads when version matches');
+assert(androidCache.includes('SOURCE_APK_BUILTIN'), 'Android cache manager must support APK built-in Tier 2 fallback');
+assert(androidCache.includes('SOURCE_HISTORICAL_CACHE'), 'Android cache manager must support historical cache Tier 3 fallback');
+assert(androidCache.includes('buildCacheBustedVersionUrl'), 'Android cache manager must defeat CDN caching on version.json');
 
 const mainActivity = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/MainActivity.java'),
@@ -125,6 +145,7 @@ const mainActivity = fs.readFileSync(
 );
 assert(mainActivity.includes('shouldInterceptRequest'), 'MainActivity must intercept same-origin requests for offline cache');
 assert(mainActivity.includes('NightcordWebCacheManager'), 'MainActivity must wire NightcordWebCacheManager');
+assert(mainActivity.includes('NightcordDiagnostics'), 'MainActivity must wire NightcordDiagnostics');
 assert(mainActivity.includes('WebView.setWebContentsDebuggingEnabled(false)'), 'WebView remote debugging must stay disabled');
 assert(mainActivity.includes('ACTION_CREATE_DOCUMENT'), 'MainActivity must use Storage Access Framework ACTION_CREATE_DOCUMENT for non-media exports');
 assert(mainActivity.includes('saveMediaToGalleryOrFallback'), 'MainActivity must save exported images/MP4 directly to Gallery via MediaStore');
@@ -133,6 +154,8 @@ assert(mainActivity.includes('ACTION_PICK_IMAGES'), 'MainActivity must use Andro
 assert(mainActivity.includes('setSupportZoom(false)'), 'MainActivity must lock WebView zoom and textZoom for fixed viewport layout stability');
 assert(mainActivity.includes('injectAndroidInputCompatShim'), 'MainActivity must inject Android soft keyboard/IME input compat shim');
 assert(mainActivity.includes('waitForWebUiPaintedAndHide'), 'MainActivity must keep boot overlay until web root renders');
+assert(mainActivity.includes('onRenderProcessGone'), 'MainActivity must handle WebView renderer crashes safely');
+assert(mainActivity.includes('onReceivedError'), 'MainActivity must capture WebView load errors');
 assert(mainActivity.includes('R.drawable.nightcord_boot_icon'), 'MainActivity boot overlay must render unified rounded Nightcord vector icon');
 assert(mainActivity.includes('ProgressInfo'), 'MainActivity must bind real cache sync ProgressInfo to boot UI');
 
@@ -170,10 +193,67 @@ assert(iosPbxproj.includes('NightcordWebCacheManager.swift in Sources'), 'Xcode 
 const iosScene = fs.readFileSync(path.join(ROOT, 'clients/ios/ios/App/App/SceneDelegate.swift'), 'utf8');
 assert(iosScene.includes('MainViewController()'), 'iOS SceneDelegate must instantiate MainViewController');
 
-// 6. Validate CI release workflow covers all 4 platforms.
+// 6. Validate CI release workflow covers all 4 platforms, APK built-in snapshot, and update.json maintenance.
 const releaseWorkflow = fs.readFileSync(path.join(ROOT, '.github/workflows/release-clients.yml'), 'utf8');
-for (const marker of ['build-android:', 'build-windows:', 'build-linux:', 'build-ios:', '*.apk', '*.aab', '*.exe', '*.msi', '*.tar.gz', '*.ipa']) {
+for (const marker of [
+  'build-android:',
+  'build-windows:',
+  'build-linux:',
+  'build-ios:',
+  'prepare-android-builtin.mjs',
+  'update-manifest.mjs',
+  'testReleaseUnitTest',
+  'GITHUB_STEP_SUMMARY',
+  '*.apk',
+  '*.aab',
+  '*.exe',
+  '*.msi',
+  '*.tar.gz',
+  '*.ipa',
+  'release-assets/update.json',
+]) {
   assert(releaseWorkflow.includes(marker), `Release workflow missing expected target marker: ${marker}`);
+}
+
+// 7. Validate strict decoupling between native App updater (update.json) and Web cache updater (version.json).
+const EXPECTED_APP_UPDATE_URL = 'https://raw.githubusercontent.com/esahhk/nightcord-software/main/update.json';
+assert(!rustCache.includes('update.json'), 'Desktop web cache.rs must never reference update.json');
+assert(!androidCache.includes('update.json'), 'Android web cache manager must never reference update.json');
+assert(!iosCacheSwift.includes('update.json'), 'iOS web cache manager must never reference update.json');
+assert(!sharedCore.includes('update.json'), 'Shared web offline core must never reference update.json');
+
+const androidAppUpdater = fs.readFileSync(
+  path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordAppUpdater.java'),
+  'utf8',
+);
+assert(androidAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Android NightcordAppUpdater must point to esahhk/nightcord-software/main/update.json');
+assert(!androidAppUpdater.includes('nightcord_fan'), 'Android NightcordAppUpdater must never reference nightcord_fan');
+assert(manifestXml.includes('REQUEST_INSTALL_PACKAGES'), 'AndroidManifest must declare REQUEST_INSTALL_PACKAGES for APK self-update');
+assert(mainActivity.includes('NightcordAppUpdater'), 'MainActivity must wire NightcordAppUpdater');
+assert(mainActivity.includes('OFFLINE_USING_CACHED'), 'MainActivity must handle OFFLINE_USING_CACHED cleanly');
+
+const rustAppUpdater = fs.readFileSync(
+  path.join(ROOT, 'clients/desktop/src-tauri/src/app_updater.rs'),
+  'utf8',
+);
+assert(rustAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Desktop app_updater.rs must point to esahhk/nightcord-software/main/update.json');
+assert(!rustAppUpdater.includes('nightcord_fan'), 'Desktop app_updater.rs must never reference nightcord_fan');
+assert(rustLib.includes('mod app_updater'), 'Desktop lib.rs must wire app_updater');
+
+const iosAppUpdater = fs.readFileSync(
+  path.join(ROOT, 'clients/ios/ios/App/App/NightcordAppUpdater.swift'),
+  'utf8',
+);
+assert(iosAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'iOS NightcordAppUpdater.swift must point to esahhk/nightcord-software/main/update.json');
+assert(!iosAppUpdater.includes('nightcord_fan'), 'iOS NightcordAppUpdater.swift must never reference nightcord_fan');
+assert(iosPbxproj.includes('NightcordAppUpdater.swift in Sources'), 'Xcode project must compile NightcordAppUpdater.swift');
+
+const updateManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'update.json'), 'utf8'));
+for (const platformKey of ['android', 'windows', 'ios']) {
+  assert(
+    updateManifest.platforms?.[platformKey]?.latestVersion,
+    `Root update.json must include platforms.${platformKey}.latestVersion`,
+  );
 }
 
 console.log('verify-clients: all multi-platform client checks and security invariants passed.');

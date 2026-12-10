@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const DESKTOP_BOOT_HTML = path.join(REPO_ROOT, 'clients', 'desktop', 'dist', 'index.html');
+const DESKTOP_UPDATE_HTML = path.join(REPO_ROOT, 'clients', 'desktop', 'dist', 'update.html');
 const PORT = Number(process.env.PORT || 3000);
 const HOST = process.env.HOST || '0.0.0.0';
 
@@ -227,6 +228,18 @@ const server = http.createServer(async (req, res) => {
     } catch {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('Boot view not found');
+    }
+    return;
+  }
+
+  if (urlPath === '/update-preview') {
+    try {
+      const html = await fs.readFile(DESKTOP_UPDATE_HTML, 'utf8');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      res.end(html);
+    } catch {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Update view not found');
     }
     return;
   }

@@ -2,8 +2,6 @@
 
 Independent native client wrappers for [Nightcord](https://nightcord.esahhk.xyz/) (upstream web repository: [`esahhk/nightcord_fan`](https://github.com/esahhk/nightcord_fan)).
 
-Original source code, UI template implementations, and the Style Skill in this repository are licensed under CC BY-NC-SA 4.0 (Attribution-NonCommercial-ShareAlike 4.0 International), without affecting SEGA's rights over the original IP.
-
 - **Android**: Capacitor 8 (`clients/android/`, Application ID `xyz.esahhk.nightcord`) -> Signed Release `.apk` & `.aab`
 - **iOS**: Capacitor 8 (`clients/ios/`, Bundle ID `xyz.esahhk.nightcord`) -> `.ipa`
 - **Windows x64**: Tauri 2 + WebView2 (`clients/desktop/`, Identifier `xyz.esahhk.nightcord`) -> `.exe` (NSIS) & `.msi` (WiX)

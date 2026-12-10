@@ -11,6 +11,7 @@ clients/android/android/app/build/
 clients/android/android/captures/
 clients/android/android/local.properties
 clients/android/android/keystore.properties
+clients/android/android/app/src/main/assets/nightcord-builtin/
 *.jks
 *.keystore
 

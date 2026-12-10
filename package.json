@@ -6,7 +6,7 @@
   "description": "Independent Android, iOS, Windows x64, and Linux x64 clients for Nightcord.",
   "scripts": {
     "dev": "node clients/shared/dev-preview.mjs",
-    "test": "node --test clients/shared/offline-bundle-core.test.mjs",
+    "test": "node --test clients/shared/offline-bundle-core.test.mjs clients/shared/android-upgrade.test.mjs clients/shared/app-updater-core.test.mjs",
     "lint": "node clients/shared/verify-clients.mjs",
     "build": "npm run lint && npm test"
   }

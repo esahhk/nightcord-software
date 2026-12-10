@@ -12,6 +12,7 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
     private static let tempExportPrefix = "nc-export-"
 
     private let cacheManager = NightcordWebCacheManager()
+    private let appUpdater = NightcordAppUpdater()
     private lazy var loopbackServer = NightcordLoopbackServer(cacheManager: cacheManager)
     private let syncQueue = DispatchQueue(label: "xyz.esahhk.nightcord.sync", qos: .userInitiated)
     private let downloadQueue = DispatchQueue(label: "xyz.esahhk.nightcord.download")
@@ -21,6 +22,8 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
     private weak var originalDelegationHandler: WebViewDelegationHandler?
 
     private var syncInFlight = false
+    private var appUpdateCheckedThisLaunch = false
+    private var activeMandatoryAppUpdate: NightcordAppUpdater.UpdateCheckResult?
     private var appPageLoaded = false
     private var fallbackHideWorkItem: DispatchWorkItem?
     fileprivate var currentLoopbackPort: UInt16 = 0
@@ -78,6 +81,7 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
         view.backgroundColor = UIColor(hexRGB: 0x3E365B)
         installBootOverlay()
         startCacheSync()
+        checkAppUpdateOnceOnLaunch()
     }
 
     deinit {
@@ -93,6 +97,86 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
                 currentLoopbackPort = port
             }
         }
+        if let mandatoryUpdate = activeMandatoryAppUpdate, presentedViewController == nil {
+            presentAppUpdateAlert(mandatoryUpdate)
+        }
+    }
+
+    private func checkAppUpdateOnceOnLaunch() {
+        guard !appUpdateCheckedThisLaunch else { return }
+        appUpdateCheckedThisLaunch = true
+        appUpdater.checkOnceOnLaunch { [weak self] result in
+            guard let self, result.updateAvailable else { return }
+            DispatchQueue.main.async {
+                self.presentAppUpdateAlert(result)
+            }
+        }
+    }
+
+    private func presentAppUpdateAlert(_ result: NightcordAppUpdater.UpdateCheckResult) {
+        guard result.updateAvailable, let actionURL = result.actionURL else { return }
+        if result.mandatory {
+            activeMandatoryAppUpdate = result
+        }
+
+        let lang = currentLanguageBucket()
+        let title: String
+        let versionLine: String
+        let notesBody = result.changelog.isEmpty
+            ? (lang == "zh" ? "Nightcord 客户端常规优化与稳定性修复。" : "Nightcord client stability and compatibility update.")
+            : result.changelog
+        let updateBtnTitle: String
+        let laterBtnTitle: String
+
+        if lang == "zh" {
+            title = result.mandatory ? "需要强制更新 Nightcord" : "发现 Nightcord 新版本"
+            versionLine = "当前 v\(result.currentVersion) → 最新 v\(result.latestVersion)"
+                + (result.mandatory ? "\n（低于最低要求 v\(result.minimumVersion) 或包含关键更新）" : "")
+            updateBtnTitle = "立即更新"
+            laterBtnTitle = "稍后更新"
+        } else if lang == "ja" {
+            title = result.mandatory ? "必須アップデート" : "新しいバージョンが利用可能"
+            versionLine = "現在 v\(result.currentVersion) → 最新 v\(result.latestVersion)"
+                + (result.mandatory ? "\n（必須バージョン v\(result.minimumVersion) 未満のため更新が必要です）" : "")
+            updateBtnTitle = "今すぐ更新"
+            laterBtnTitle = "あとで"
+        } else {
+            title = result.mandatory ? "Update Required" : "Nightcord Update Available"
+            versionLine = "v\(result.currentVersion) → v\(result.latestVersion)"
+                + (result.mandatory ? "\n(Required update: minimum v\(result.minimumVersion))" : "")
+            updateBtnTitle = "Update Now"
+            laterBtnTitle = "Later"
+        }
+
+        let alert = UIAlertController(
+            title: title,
+            message: "\(versionLine)\n\n\(notesBody)",
+            preferredStyle: .alert
+        )
+        alert.addAction(UIAlertAction(title: updateBtnTitle, style: .default) { [weak self] _ in
+            self?.openExternalURL(actionURL)
+            if result.mandatory {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                    if let pending = self?.activeMandatoryAppUpdate, self?.presentedViewController == nil {
+                        self?.presentAppUpdateAlert(pending)
+                    }
+                }
+            }
+        })
+        if !result.mandatory {
+            alert.addAction(UIAlertAction(title: laterBtnTitle, style: .cancel, handler: nil))
+        }
+        present(alert, animated: true)
+    }
+
+    fileprivate func handleWebContentProcessTerminated() {
+        appPageLoaded = false
+        if let overlay = bootOverlay {
+            overlay.alpha = 1.0
+            overlay.isHidden = false
+            view.bringSubviewToFront(overlay)
+        }
+        startCacheSync()
     }
 
     // MARK: - Boot Overlay Construction
@@ -1173,6 +1257,7 @@ private final class NightcordWebViewDelegateProxy: NSObject, WKNavigationDelegat
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         originalDelegate?.webViewWebContentProcessDidTerminate(webView)
+        owner?.handleWebContentProcessTerminated()
     }
 
     func webView(

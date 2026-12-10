@@ -1,3 +1,4 @@
+mod app_updater;
 mod cache;
 
 #[cfg(not(target_os = "windows"))]
@@ -407,6 +408,215 @@ fn spawn_cache_sync(
     });
 }
 
+fn push_updater_progress(
+    window: &WebviewWindow,
+    phase: &str,
+    percent: u32,
+    message: &str,
+) {
+    let payload = serde_json::json!({
+        "phase": phase,
+        "percent": percent,
+        "message": message,
+    });
+    if let Ok(json_str) = serde_json::to_string(&payload) {
+        let _ = window.eval(&format!(
+            "window.__ncUpdateProgress && window.__ncUpdateProgress({json_str});"
+        ));
+    }
+}
+
+fn is_local_updater_url(url: &Url) -> bool {
+    let is_tauri_scheme = url.scheme().eq_ignore_ascii_case("tauri")
+        || url.scheme().eq_ignore_ascii_case("http")
+        || url.scheme().eq_ignore_ascii_case("https");
+    let is_localhost = url
+        .host_str()
+        .map(|h| h.eq_ignore_ascii_case("tauri.localhost") || h.eq_ignore_ascii_case("localhost"))
+        .unwrap_or(false);
+    is_tauri_scheme && is_localhost && url.path() == "/update.html"
+}
+
+fn present_app_update_window(
+    app_handle: tauri::AppHandle,
+    update: app_updater::AvailableAppUpdate,
+    diag_dir: std::path::PathBuf,
+) {
+    if app_handle.get_webview_window("updater").is_some() {
+        return;
+    }
+    if update.mandatory {
+        if let Some(main_win) = app_handle.get_webview_window("main") {
+            let _ = main_win.hide();
+        }
+    }
+
+    let payload_json = serde_json::to_string(&update).unwrap_or_else(|_| "{}".to_string());
+    let downloading = Arc::new(AtomicBool::new(false));
+    let completed_install_launch = Arc::new(AtomicBool::new(false));
+    let mandatory = update.mandatory;
+
+    let app_for_nav = app_handle.clone();
+    let app_for_close = app_handle.clone();
+    let dl_for_nav = downloading.clone();
+    let launch_for_close = completed_install_launch.clone();
+    let launch_for_nav = completed_install_launch.clone();
+    let update_for_nav = update.clone();
+    let diag_for_nav = diag_dir.clone();
+
+    let builder = WebviewWindowBuilder::new(
+        &app_handle,
+        "updater",
+        WebviewUrl::App("update.html".into()),
+    )
+    .title("Nightcord 更新")
+    .inner_size(460.0, 500.0)
+    .resizable(false)
+    .decorations(true)
+    .theme(Some(Theme::Dark))
+    .background_color(Color(0x3E, 0x36, 0x5B, 0xFF))
+    .center()
+    .on_navigation(move |url| {
+        if !is_local_updater_url(url) {
+            return false;
+        }
+        let Some(query) = url.query() else {
+            return true;
+        };
+        if query.contains("nc_action=ready") {
+            if let Some(upd_win) = app_for_nav.get_webview_window("updater") {
+                let _ = upd_win.eval(&format!(
+                    "window.__ncInitAppUpdate && window.__ncInitAppUpdate({payload_json});"
+                ));
+            }
+            return false;
+        }
+        if query.contains("nc_action=later") {
+            if !mandatory {
+                if let Some(upd_win) = app_for_nav.get_webview_window("updater") {
+                    let _ = upd_win.close();
+                }
+            }
+            return false;
+        }
+        if query.contains("nc_action=start") {
+            if dl_for_nav
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return false;
+            }
+            let app_bg = app_for_nav.clone();
+            let dl_flag = dl_for_nav.clone();
+            let launched_flag = launch_for_nav.clone();
+            let upd_info = update_for_nav.clone();
+            let diag_bg = diag_for_nav.clone();
+
+            std::thread::spawn(move || {
+                if upd_info.platform != "windows" {
+                    let target = if app_updater::is_trusted_update_url(&upd_info.release_url) {
+                        upd_info.release_url.clone()
+                    } else {
+                        upd_info.download_url.clone()
+                    };
+                    let _ = open::that_detached(&target);
+                    dl_flag.store(false, Ordering::SeqCst);
+                    if !upd_info.mandatory {
+                        if let Some(upd_win) = app_bg.get_webview_window("updater") {
+                            let _ = upd_win.close();
+                        }
+                    }
+                    return;
+                }
+
+                let dest_dir = app_bg
+                    .path()
+                    .app_local_data_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir())
+                    .join("app-updates");
+                let res = app_updater::download_and_verify_installer(
+                    &upd_info,
+                    &dest_dir,
+                    &diag_bg,
+                    |phase, pct, msg| {
+                        if let Some(upd_win) = app_bg.get_webview_window("updater") {
+                            push_updater_progress(&upd_win, phase, pct, msg);
+                        }
+                    },
+                );
+
+                match res {
+                    Ok(installer_path) => {
+                        match std::process::Command::new(&installer_path).spawn() {
+                            Ok(_) => {
+                                launched_flag.store(true, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(350));
+                                app_bg.exit(0);
+                            }
+                            Err(err) => {
+                                let msg = format!("无法启动安装程序: {err}");
+                                app_updater::record_updater_diagnostic(
+                                    &diag_bg,
+                                    "APP_UPDATE_INSTALL_FAILED",
+                                    "ERROR",
+                                    &msg,
+                                );
+                                if let Some(upd_win) = app_bg.get_webview_window("updater") {
+                                    push_updater_progress(&upd_win, "error", 0, &msg);
+                                }
+                            }
+                        }
+                    }
+                    Err(err_msg) => {
+                        if let Some(upd_win) = app_bg.get_webview_window("updater") {
+                            push_updater_progress(&upd_win, "error", 0, &err_msg);
+                        }
+                    }
+                }
+                dl_flag.store(false, Ordering::SeqCst);
+            });
+            return false;
+        }
+        true
+    });
+
+    if let Ok(upd_win) = builder.build() {
+        upd_win.on_window_event(move |event| {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                if mandatory && !launch_for_close.load(Ordering::SeqCst) {
+                    app_for_close.exit(0);
+                }
+            }
+        });
+        let _ = upd_win.show();
+        let _ = upd_win.set_focus();
+    }
+}
+
+fn spawn_app_update_check_once(
+    app_handle: tauri::AppHandle,
+    diag_dir: std::path::PathBuf,
+    checked_once: Arc<AtomicBool>,
+) {
+    if checked_once
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let current_ver = app_handle.package_info().version.to_string();
+    let platform = app_updater::current_platform_key().to_string();
+    std::thread::spawn(move || {
+        if let Some(update) = app_updater::check_for_app_update(&current_ver, &platform, &diag_dir) {
+            let app_ui = app_handle.clone();
+            let diag_ui = diag_dir.clone();
+            let _ = app_handle.run_on_main_thread(move || {
+                present_app_update_window(app_ui, update, diag_ui);
+            });
+        }
+    });
+}
+
 #[cfg(target_os = "windows")]
 fn attach_webview2_offline_interceptor(
     window: &WebviewWindow,
@@ -503,9 +713,12 @@ fn attach_webview2_offline_interceptor(
 pub fn run() {
     tauri::Builder::default()
         .setup(|app| {
-            let cache_root = app.path().app_local_data_dir()?.join("webcache");
+            let local_data_dir = app.path().app_local_data_dir()?;
+            let cache_root = local_data_dir.join("webcache");
+            let diag_dir = local_data_dir.join("diagnostics");
             let shared_active: Arc<RwLock<Option<cache::ActiveBundle>>> = Arc::new(RwLock::new(None));
             let sync_in_flight = Arc::new(AtomicBool::new(false));
+            let app_update_checked_once = Arc::new(AtomicBool::new(false));
 
             #[cfg(not(target_os = "windows"))]
             let loopback_port = linux_loopback::start_server(shared_active.clone()).unwrap_or(0);
@@ -620,6 +833,11 @@ pub fn run() {
 
             attach_webview2_offline_interceptor(&window, shared_active.clone())?;
             let _ = window.show();
+            spawn_app_update_check_once(
+                app.handle().clone(),
+                diag_dir,
+                app_update_checked_once,
+            );
             spawn_cache_sync(window, cache_root, shared_active, sync_in_flight, loopback_port);
             Ok(())
         })

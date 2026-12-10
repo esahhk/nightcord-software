@@ -16,7 +16,15 @@ export const CORE_NIGHTCORD_PATHS = [
   '/assets/avatars/amia.png',
 ];
 
-const STATIC_EXT_RE = /\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|json|txt)$/i;
+const STATIC_EXT_RE =
+  /\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|txt|mp3|wav|ogg|mp4|webm|wasm)$/i;
+
+export function buildCacheBustedUrl(baseUrl, now = Date.now(), nonce = Math.random().toString(36).slice(2, 8)) {
+  const url = new URL(baseUrl);
+  url.searchParams.set('_nc_ts', String(now));
+  url.searchParams.set('_nc_n', String(nonce));
+  return url.toString();
+}
 
 export function parseRemoteVersionManifest(rawPayload) {
   const text = Buffer.isBuffer(rawPayload)
@@ -63,14 +71,7 @@ export function normalizeSameOriginPath(rawRef, baseUrl = `${TRUSTED_ORIGIN}/`) 
     return null;
   }
 
-  if (
-    lower.includes('..') ||
-    lower.includes('%2e') ||
-    lower.includes('\\') ||
-    lower.includes('%5c')
-  ) {
-    return null;
-  }
+  if (lower.startsWith('//')) return null;
 
   let resolved;
   try {
@@ -83,24 +84,70 @@ export function normalizeSameOriginPath(rawRef, baseUrl = `${TRUSTED_ORIGIN}/`) 
   if (resolved.hostname.toLowerCase() !== TRUSTED_HOST) return null;
   if (resolved.port && resolved.port !== '443') return null;
 
+  // Reject raw traversal attempts outside trusted origin root or encoded dot/slash escapes.
+  if (
+    lower.includes('%2e') ||
+    lower.includes('\\') ||
+    lower.includes('%5c')
+  ) {
+    return null;
+  }
+
   const pathname = resolved.pathname || '/';
   if (pathname.startsWith('/api/') || pathname === '/api') return null;
   if (pathname.includes('..') || pathname.includes('\\')) return null;
 
+  // Reject explicit caller-supplied cross-directory traversal like /assets/../../etc/passwd
+  // while permitting valid bundler-relative chunk references such as ../fonts/foo.woff2 resolved inside origin.
+  if (trimmed.startsWith('/') && trimmed.includes('..')) {
+    return null;
+  }
+
   return pathname;
+}
+
+export function resolveRelativeAssetPath(rawRef, sourceFilePath = '/assets/index.js') {
+  if (typeof rawRef !== 'string') return null;
+  const trimmed = rawRef.trim();
+  if (!trimmed) return null;
+  const cleanSource = normalizeSameOriginPath(sourceFilePath, `${TRUSTED_ORIGIN}/`) || '/assets/index.js';
+  const baseUrl = `${TRUSTED_ORIGIN}${cleanSource}`;
+  if (trimmed.startsWith('./') || trimmed.startsWith('../')) {
+    const parentSegments = cleanSource.split('/').filter(Boolean).slice(0, -1);
+    const refSegments = trimmed.split('?')[0].split('#')[0].split('/').filter(Boolean);
+    let depth = parentSegments.length;
+    for (const seg of refSegments) {
+      if (seg === '.') continue;
+      if (seg === '..') {
+        depth -= 1;
+        if (depth < 0) return null;
+      } else {
+        depth += 1;
+      }
+    }
+    try {
+      const resolved = new URL(trimmed, baseUrl);
+      if (resolved.origin !== TRUSTED_ORIGIN) return null;
+      return normalizeSameOriginPath(resolved.pathname, `${TRUSTED_ORIGIN}/`);
+    } catch {
+      return null;
+    }
+  }
+  return normalizeSameOriginPath(trimmed, baseUrl);
 }
 
 export function extractAssetsFromHtml(html) {
   if (typeof html !== 'string' || !html.trim()) return [];
   const found = new Set(CORE_NIGHTCORD_PATHS);
 
-  const attrRe = /\b(?:src|href|content)\s*=\s*["']([^"']+)["']/gi;
+  const attrRe = /\b(?:src|href|content|poster)\s*=\s*["']([^"']+)["']/gi;
   let match;
   while ((match = attrRe.exec(html)) !== null) {
     const normalized = normalizeSameOriginPath(match[1]);
     if (!normalized || normalized === '/') continue;
     if (
       normalized.startsWith('/assets/') ||
+      normalized.startsWith('/src/assets/') ||
       STATIC_EXT_RE.test(normalized)
     ) {
       found.add(normalized);
@@ -109,23 +156,20 @@ export function extractAssetsFromHtml(html) {
   return Array.from(found).sort();
 }
 
-export function extractAssetsFromCode(codeText) {
+export function extractAssetsFromCode(codeText, sourceFilePath = '/assets/index.js') {
   if (typeof codeText !== 'string' || !codeText) return [];
   const found = new Set();
 
   const patterns = [
-    /["'`](\/assets\/[A-Za-z0-9_./-]+\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf|json))["'`]/g,
-    /["'`](\.\/[A-Za-z0-9_.-]+\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf))["'`]/g,
+    /["'`](\/(?:assets|src\/assets)\/[A-Za-z0-9_./-]+\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|mp3|wav|ogg|mp4|webm|wasm))["'`]/g,
+    /["'`](\.\.?\/[A-Za-z0-9_./-]+\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|mp3|wav|ogg|mp4|webm|wasm))["'`]/g,
     /url\(\s*["']?([^)"']+)["']?\s*\)/gi,
   ];
 
   for (const re of patterns) {
     let m;
     while ((m = re.exec(codeText)) !== null) {
-      const candidate = m[1].startsWith('./')
-        ? `/assets/${m[1].slice(2)}`
-        : m[1];
-      const normalized = normalizeSameOriginPath(candidate);
+      const normalized = resolveRelativeAssetPath(m[1], sourceFilePath);
       if (normalized && STATIC_EXT_RE.test(normalized)) {
         found.add(normalized);
       }
@@ -193,11 +237,42 @@ export function guessContentType(assetPath) {
   if (lower.endsWith('.png')) return 'image/png';
   if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) return 'image/jpeg';
   if (lower.endsWith('.webp')) return 'image/webp';
+  if (lower.endsWith('.gif')) return 'image/gif';
   if (lower.endsWith('.ico')) return 'image/x-icon';
   if (lower.endsWith('.json')) return 'application/json; charset=utf-8';
   if (lower.endsWith('.woff2')) return 'font/woff2';
   if (lower.endsWith('.woff')) return 'font/woff';
+  if (lower.endsWith('.ttf')) return 'font/ttf';
+  if (lower.endsWith('.otf')) return 'font/otf';
+  if (lower.endsWith('.mp3')) return 'audio/mpeg';
+  if (lower.endsWith('.wav')) return 'audio/wav';
+  if (lower.endsWith('.ogg')) return 'audio/ogg';
+  if (lower.endsWith('.mp4')) return 'video/mp4';
+  if (lower.endsWith('.webm')) return 'video/webm';
+  if (lower.endsWith('.wasm')) return 'application/wasm';
   return 'application/octet-stream';
+}
+
+export async function verifyBuiltinSnapshotDir(builtinRootDir) {
+  try {
+    const metaPath = path.join(builtinRootDir, 'builtin-meta.json');
+    const distDir = path.join(builtinRootDir, 'dist');
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    if (!meta || typeof meta.webVersion !== 'string' || !meta.files || typeof meta.files['/index.html'] !== 'string') {
+      return { valid: false, reason: 'Invalid builtin-meta.json schema' };
+    }
+    for (const [assetPath, expectedSha] of Object.entries(meta.files)) {
+      const diskPath = safeResolveInVersionDir(distDir, assetPath);
+      if (!diskPath) return { valid: false, reason: `Unsafe builtin path: ${assetPath}` };
+      const bytes = await fs.readFile(diskPath);
+      if (sha256Hex(bytes) !== expectedSha) {
+        return { valid: false, reason: `SHA-256 mismatch on builtin asset ${assetPath}` };
+      }
+    }
+    return { valid: true, meta };
+  } catch (err) {
+    return { valid: false, reason: String(err?.message || err) };
+  }
 }
 
 export class VersionedBundleStore {
@@ -263,6 +338,26 @@ export class VersionedBundleStore {
     }
   }
 
+  async listVerifiedHistoricalVersions(excludeVersionId = null) {
+    await this.ensureLayout();
+    const entries = await fs.readdir(this.versionsDir).catch(() => []);
+    const records = [];
+    for (const entry of entries) {
+      if (entry === excludeVersionId) continue;
+      if (await this.verifyVersionComplete(entry)) {
+        const manifest = await this.readVersionManifest(entry);
+        records.push({
+          versionId: entry,
+          remoteVersion: manifest?.remoteVersion || null,
+          createdAt: manifest?.createdAt || '',
+          fileCount: Object.keys(manifest?.files || {}).length,
+        });
+      }
+    }
+    records.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+    return records;
+  }
+
   async writeJsonAtomic(targetPath, data) {
     const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
     await fs.writeFile(tmpPath, JSON.stringify(data, null, 2), 'utf8');
@@ -271,11 +366,28 @@ export class VersionedBundleStore {
 
   async syncWithFetcher(fetcher, options = {}) {
     await this.ensureLayout();
+    const log = typeof options.onLog === 'function' ? options.onLog : () => {};
+    const maxHistoricalVersions =
+      typeof options.maxHistoricalVersions === 'number' && options.maxHistoricalVersions >= 0
+        ? Math.floor(options.maxHistoricalVersions)
+        : 0;
+
+    let builtinMeta = null;
+    if (options.builtinRootDir) {
+      const check = await verifyBuiltinSnapshotDir(options.builtinRootDir);
+      if (check.valid) {
+        builtinMeta = check.meta;
+        log('builtin_check', { valid: true, webVersion: builtinMeta.webVersion, fileCount: builtinMeta.fileCount });
+      } else {
+        log('builtin_check', { valid: false, reason: check.reason });
+      }
+    }
+
     const current = await this.readCurrentPointer();
     const hasValidCurrent = current ? await this.verifyVersionComplete(current.activeVersionId) : false;
-    const activeBefore = hasValidCurrent ? current.activeVersionId : null;
-    const activeManifest = activeBefore ? await this.readVersionManifest(activeBefore) : null;
-    const activeRemoteVersion =
+    let activeBefore = hasValidCurrent ? current.activeVersionId : null;
+    let activeManifest = activeBefore ? await this.readVersionManifest(activeBefore) : null;
+    let activeRemoteVersion =
       activeBefore
         ? (typeof current?.remoteVersion === 'string' && current.remoteVersion.trim()
             ? current.remoteVersion.trim()
@@ -284,18 +396,42 @@ export class VersionedBundleStore {
               : null)
         : null;
 
+    if (!activeBefore) {
+      const historical = await this.listVerifiedHistoricalVersions();
+      if (historical.length > 0) {
+        activeBefore = historical[0].versionId;
+        activeManifest = await this.readVersionManifest(activeBefore);
+        activeRemoteVersion = historical[0].remoteVersion;
+        log('fallback_to_historical_cache', { versionId: activeBefore, remoteVersion: activeRemoteVersion });
+      }
+    }
+
     let resolvedRemoteVersion = null;
     if (typeof options.fetchVersionManifest === 'function') {
       try {
         const versionPayload = await options.fetchVersionManifest();
         resolvedRemoteVersion = parseRemoteVersionManifest(versionPayload);
+        log('version_check_success', { remoteVersion: resolvedRemoteVersion });
       } catch (error) {
+        log('version_check_failed', { error: String(error?.message || error), isOffline: Boolean(error?.isOffline) });
         if (activeBefore) {
           return {
             status: error?.isOffline ? 'offline_cached' : 'update_failed_fallback',
             canEnterApp: true,
             activeVersionId: activeBefore,
             remoteVersion: activeRemoteVersion,
+            resourceSource: 'online_cache',
+            skippedSiteRequests: true,
+            errorMessage: String(error?.message || error),
+          };
+        }
+        if (builtinMeta) {
+          return {
+            status: error?.isOffline ? 'offline_using_builtin' : 'update_failed_using_builtin',
+            canEnterApp: true,
+            activeVersionId: null,
+            remoteVersion: builtinMeta.webVersion,
+            resourceSource: 'apk_builtin',
             skippedSiteRequests: true,
             errorMessage: String(error?.message || error),
           };
@@ -306,10 +442,10 @@ export class VersionedBundleStore {
             canEnterApp: false,
             activeVersionId: null,
             remoteVersion: null,
+            resourceSource: 'none',
             errorMessage: String(error?.message || error),
           };
         }
-        // First boot only: if version.json endpoint returns non-network error (e.g. HTTP 503), fall through to full bundle sync.
         resolvedRemoteVersion = null;
       }
 
@@ -320,19 +456,35 @@ export class VersionedBundleStore {
           updatedAt: current?.updatedAt || new Date().toISOString(),
           lastCheckedAt: new Date().toISOString(),
         });
+        log('version_up_to_date', { remoteVersion: resolvedRemoteVersion, source: 'online_cache' });
         return {
           status: 'up_to_date',
           canEnterApp: true,
           activeVersionId: activeBefore,
           remoteVersion: resolvedRemoteVersion,
+          resourceSource: 'online_cache',
           skippedSiteRequests: true,
           fileCount: Object.keys(activeManifest?.files || {}).length,
+        };
+      }
+
+      if (!activeBefore && builtinMeta && resolvedRemoteVersion && builtinMeta.webVersion === resolvedRemoteVersion) {
+        log('version_up_to_date', { remoteVersion: resolvedRemoteVersion, source: 'apk_builtin' });
+        return {
+          status: 'using_builtin_version',
+          canEnterApp: true,
+          activeVersionId: null,
+          remoteVersion: builtinMeta.webVersion,
+          resourceSource: 'apk_builtin',
+          skippedSiteRequests: true,
+          fileCount: builtinMeta.fileCount,
         };
       }
     }
 
     let stagePath = null;
     try {
+      log('download_started', { targetVersion: resolvedRemoteVersion || 'unknown' });
       const indexBytes = await fetcher('/');
       validateBundleArtifact('/index.html', indexBytes);
       const htmlText = indexBytes.toString('utf8');
@@ -353,7 +505,7 @@ export class VersionedBundleStore {
         downloaded.set(nextPath, body);
 
         if (/\.(?:js|mjs|css)$/i.test(nextPath)) {
-          const extra = extractAssetsFromCode(body.toString('utf8'));
+          const extra = extractAssetsFromCode(body.toString('utf8'), nextPath);
           for (const extraPath of extra) {
             if (!visited.has(extraPath)) {
               queue.push(extraPath);
@@ -381,11 +533,13 @@ export class VersionedBundleStore {
           updatedAt: current?.updatedAt || new Date().toISOString(),
           lastCheckedAt: new Date().toISOString(),
         });
+        log('version_up_to_date', { remoteVersion: resolvedRemoteVersion ?? activeRemoteVersion, source: 'online_cache' });
         return {
           status: 'up_to_date',
           canEnterApp: true,
           activeVersionId: activeBefore,
           remoteVersion: resolvedRemoteVersion ?? activeRemoteVersion,
+          resourceSource: 'online_cache',
           skippedSiteRequests: false,
           fileCount: downloaded.size,
         };
@@ -428,19 +582,26 @@ export class VersionedBundleStore {
         lastCheckedAt: new Date().toISOString(),
       });
 
-      // Prune previous versions strictly after current.json points cleanly to the new verified version.
       const entries = await fs.readdir(this.versionsDir);
+      const otherDirs = [];
       for (const entry of entries) {
         if (entry !== versionId) {
-          await fs.rm(path.join(this.versionsDir, entry), { recursive: true, force: true });
+          const m = await this.readVersionManifest(entry);
+          otherDirs.push({ entry, createdAt: m?.createdAt || '' });
         }
       }
+      otherDirs.sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt)));
+      for (let i = maxHistoricalVersions; i < otherDirs.length; i++) {
+        await fs.rm(path.join(this.versionsDir, otherDirs[i].entry), { recursive: true, force: true });
+      }
 
+      log('update_success', { versionId, remoteVersion: resolvedRemoteVersion, fileCount: downloaded.size });
       return {
         status: 'updated',
         canEnterApp: true,
         activeVersionId: versionId,
         remoteVersion: resolvedRemoteVersion,
+        resourceSource: 'online_cache',
         skippedSiteRequests: false,
         fileCount: downloaded.size,
       };
@@ -448,12 +609,24 @@ export class VersionedBundleStore {
       if (stagePath) {
         await fs.rm(stagePath, { recursive: true, force: true }).catch(() => {});
       }
+      log('download_or_verify_failed', { error: String(error?.message || error) });
       if (activeBefore) {
         return {
           status: error?.isOffline ? 'offline_cached' : 'update_failed_fallback',
           canEnterApp: true,
           activeVersionId: activeBefore,
           remoteVersion: activeRemoteVersion,
+          resourceSource: 'online_cache',
+          errorMessage: String(error?.message || error),
+        };
+      }
+      if (builtinMeta) {
+        return {
+          status: error?.isOffline ? 'offline_using_builtin' : 'update_failed_using_builtin',
+          canEnterApp: true,
+          activeVersionId: null,
+          remoteVersion: builtinMeta.webVersion,
+          resourceSource: 'apk_builtin',
           errorMessage: String(error?.message || error),
         };
       }
@@ -462,6 +635,7 @@ export class VersionedBundleStore {
         canEnterApp: false,
         activeVersionId: null,
         remoteVersion: null,
+        resourceSource: 'none',
         errorMessage: String(error?.message || error),
       };
     }
