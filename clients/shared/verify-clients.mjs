@@ -203,6 +203,12 @@ for (const marker of [
   'prepare-android-builtin.mjs',
   'update-manifest.mjs',
   'testReleaseUnitTest',
+  'NIGHTCORD_KEYSTORE_FILE=',
+  'NIGHTCORD_KEYSTORE_PASSWORD<<',
+  'NIGHTCORD_KEY_ALIAS<<',
+  'NIGHTCORD_KEY_PASSWORD<<',
+  'GITHUB_ENV',
+  'keytool -list',
   'GITHUB_STEP_SUMMARY',
   '*.apk',
   '*.aab',
@@ -213,6 +219,20 @@ for (const marker of [
   'release-assets/update.json',
 ]) {
   assert(releaseWorkflow.includes(marker), `Release workflow missing expected target marker: ${marker}`);
+}
+
+const androidAppGradle = fs.readFileSync(
+  path.join(ROOT, 'clients/android/android/app/build.gradle'),
+  'utf8',
+);
+for (const envName of [
+  'NIGHTCORD_KEYSTORE_FILE',
+  'NIGHTCORD_KEYSTORE_PASSWORD',
+  'NIGHTCORD_KEY_ALIAS',
+  'NIGHTCORD_KEY_PASSWORD',
+]) {
+  assert(androidAppGradle.includes(envName), `Android app/build.gradle missing expected signing env var: ${envName}`);
+  assert(releaseWorkflow.includes(envName), `Release workflow missing expected signing env var: ${envName}`);
 }
 
 // 7. Validate strict decoupling between native App updater (update.json) and Web cache updater (version.json).

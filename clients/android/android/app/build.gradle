@@ -10,11 +10,17 @@ def envKeystorePath = System.getenv("NIGHTCORD_KEYSTORE_FILE") ?: keystoreProper
 def envKeystorePassword = System.getenv("NIGHTCORD_KEYSTORE_PASSWORD") ?: keystoreProperties.getProperty("storePassword")
 def envKeyAlias = System.getenv("NIGHTCORD_KEY_ALIAS") ?: keystoreProperties.getProperty("keyAlias")
 def envKeyPassword = System.getenv("NIGHTCORD_KEY_PASSWORD") ?: keystoreProperties.getProperty("keyPassword")
+def trimmedKeystorePath = envKeystorePath != null ? envKeystorePath.trim() : ""
+def trimmedKeyAlias = envKeyAlias != null ? envKeyAlias.trim() : ""
+def resolvedKeystoreFile = !trimmedKeystorePath.isEmpty()
+    ? (new File(trimmedKeystorePath).isAbsolute() ? new File(trimmedKeystorePath) : rootProject.file(trimmedKeystorePath))
+    : null
 def hasReleaseSigning = (
-    envKeystorePath != null && !envKeystorePath.trim().isEmpty() &&
-    file(envKeystorePath).exists() &&
+    resolvedKeystoreFile != null &&
+    resolvedKeystoreFile.isFile() &&
+    resolvedKeystoreFile.length() > 0 &&
     envKeystorePassword != null && !envKeystorePassword.isEmpty() &&
-    envKeyAlias != null && !envKeyAlias.trim().isEmpty() &&
+    !trimmedKeyAlias.isEmpty() &&
     envKeyPassword != null && !envKeyPassword.isEmpty()
 )
 
@@ -39,9 +45,9 @@ android {
     signingConfigs {
         if (hasReleaseSigning) {
             release {
-                storeFile file(envKeystorePath)
+                storeFile resolvedKeystoreFile
                 storePassword envKeystorePassword
-                keyAlias envKeyAlias
+                keyAlias trimmedKeyAlias
                 keyPassword envKeyPassword
                 enableV1Signing true
                 enableV2Signing true
@@ -74,7 +80,12 @@ gradle.taskGraph.whenReady { taskGraph ->
     }
     if (isReleaseTask && !hasReleaseSigning) {
         throw new GradleException(
-            "Release signing credentials are not configured. Set NIGHTCORD_KEYSTORE_FILE, NIGHTCORD_KEYSTORE_PASSWORD, NIGHTCORD_KEY_ALIAS, and NIGHTCORD_KEY_PASSWORD (or keystore.properties) before building a Release APK/AAB."
+            "Release signing credentials are not configured. Set NIGHTCORD_KEYSTORE_FILE, NIGHTCORD_KEYSTORE_PASSWORD, NIGHTCORD_KEY_ALIAS, and NIGHTCORD_KEY_PASSWORD (or keystore.properties) before building a Release APK/AAB. " +
+            "[keystorePathSet=${!trimmedKeystorePath.isEmpty()}, " +
+            "keystoreFileValid=${resolvedKeystoreFile != null && resolvedKeystoreFile.isFile() && resolvedKeystoreFile.length() > 0}, " +
+            "keystorePasswordSet=${envKeystorePassword != null && !envKeystorePassword.isEmpty()}, " +
+            "keyAliasSet=${!trimmedKeyAlias.isEmpty()}, " +
+            "keyPasswordSet=${envKeyPassword != null && !envKeyPassword.isEmpty()}]"
         )
     }
 }

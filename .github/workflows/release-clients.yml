@@ -115,6 +115,10 @@ jobs:
 
           echo "version_name=${RAW_VER}" >> "$GITHUB_OUTPUT"
           echo "version_code=${VER_CODE}" >> "$GITHUB_OUTPUT"
+          {
+            echo "NIGHTCORD_VERSION_NAME=${RAW_VER}"
+            echo "NIGHTCORD_VERSION_CODE=${VER_CODE}"
+          } >> "${GITHUB_ENV}"
 
       - name: Run client integrity, TypeScript, and offline bundle unit tests
         run: |
@@ -177,28 +181,69 @@ jobs:
         working-directory: clients/android
         run: npx cap sync android
 
+      - name: Restore Android release keystore and export signing environment
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_PATH="${RUNNER_TEMP}/nightcord-release.jks"
+          rm -f "${KEYSTORE_PATH}"
+
+          if ! printf '%s' "${KEYSTORE_B64}" | tr -d '[:space:]' | base64 --decode > "${KEYSTORE_PATH}"; then
+            echo "::error::Failed to decode ANDROID_KEYSTORE_BASE64 into ${KEYSTORE_PATH}." >&2
+            rm -f "${KEYSTORE_PATH}"
+            exit 1
+          fi
+          chmod 600 "${KEYSTORE_PATH}"
+
+          if [[ ! -s "${KEYSTORE_PATH}" ]]; then
+            echo "::error::Restored keystore file ${KEYSTORE_PATH} is missing or empty." >&2
+            rm -f "${KEYSTORE_PATH}"
+            exit 1
+          fi
+
+          DELIM="NIGHTCORD_ENV_EOF_${GITHUB_RUN_ID:-0}_${GITHUB_RUN_ATTEMPT:-1}_$$"
+          {
+            echo "NIGHTCORD_KEYSTORE_FILE=${KEYSTORE_PATH}"
+            printf 'NIGHTCORD_KEYSTORE_PASSWORD<<%s\n%s\n%s\n' "${DELIM}" "${KEYSTORE_PASS}" "${DELIM}"
+            printf 'NIGHTCORD_KEY_ALIAS<<%s\n%s\n%s\n' "${DELIM}" "${KEY_ALIAS}" "${DELIM}"
+            printf 'NIGHTCORD_KEY_PASSWORD<<%s\n%s\n%s\n' "${DELIM}" "${KEY_PASS}" "${DELIM}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Verify Android keystore and signing environment
+        run: |
+          set -euo pipefail
+          for var_name in NIGHTCORD_KEYSTORE_FILE NIGHTCORD_KEYSTORE_PASSWORD NIGHTCORD_KEY_ALIAS NIGHTCORD_KEY_PASSWORD; do
+            if [[ -z "${!var_name:-}" ]]; then
+              echo "::error::Required Android signing variable ${var_name} was not propagated via GITHUB_ENV." >&2
+              exit 1
+            fi
+          done
+
+          if [[ ! -f "${NIGHTCORD_KEYSTORE_FILE}" || ! -s "${NIGHTCORD_KEYSTORE_FILE}" ]]; then
+            echo "::error::Android release keystore does not exist or is empty at ${NIGHTCORD_KEYSTORE_FILE}." >&2
+            exit 1
+          fi
+
+          if ! KEYTOOL_ERR="$(keytool -list \
+            -keystore "${NIGHTCORD_KEYSTORE_FILE}" \
+            -storepass:env NIGHTCORD_KEYSTORE_PASSWORD \
+            -alias "${NIGHTCORD_KEY_ALIAS}" 2>&1)"; then
+            echo "::error::Android keystore validation failed (${KEYTOOL_ERR}). Check ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, and ANDROID_KEY_ALIAS." >&2
+            exit 1
+          fi
+
       - name: Run Android JVM unit tests
         working-directory: clients/android/android
         run: |
           chmod +x ./gradlew
           ./gradlew testReleaseUnitTest --no-daemon
 
-      - name: Decode Android release keystore
-        env:
-          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          printf '%s' "${KEYSTORE_B64}" | base64 --decode > "${RUNNER_TEMP}/nightcord-release.jks"
-          chmod 600 "${RUNNER_TEMP}/nightcord-release.jks"
-
       - name: Build signed Release APK and AAB
         working-directory: clients/android/android
-        env:
-          NIGHTCORD_KEYSTORE_FILE: ${{ runner.temp }}/nightcord-release.jks
-          NIGHTCORD_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          NIGHTCORD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          NIGHTCORD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          NIGHTCORD_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
-          NIGHTCORD_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
         run: |
           chmod +x ./gradlew
           ./gradlew assembleRelease bundleRelease --no-daemon
@@ -228,9 +273,13 @@ jobs:
             echo "| Verification | \`npm run build + typecheck + prepare-android-builtin + testReleaseUnitTest + assembleRelease + bundleRelease\` |"
           } >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Shred temporary keystore
+      - name: Clean up temporary Android keystore
         if: always()
-        run: rm -f "${RUNNER_TEMP}/nightcord-release.jks"
+        run: |
+          rm -f "${RUNNER_TEMP}/nightcord-release.jks"
+          if [[ -n "${NIGHTCORD_KEYSTORE_FILE:-}" ]]; then
+            rm -f "${NIGHTCORD_KEYSTORE_FILE}"
+          fi
 
       - name: Upload Android Release artifacts
         uses: actions/upload-artifact@v4
