@@ -168,6 +168,15 @@ jobs:
             exit 1
           fi
 
+          node --input-type=module -e "
+            import { verifyBuiltinSnapshotDir } from './clients/shared/offline-bundle-core.mjs';
+            const res = await verifyBuiltinSnapshotDir('clients/android/android/app/src/main/assets/nightcord-builtin');
+            if (!res.valid) { console.error('Builtin verification failed:', res.reason); process.exit(1); }
+            const bad = Object.keys(res.meta.files || {}).filter((p) => p === '/app' || p.startsWith('/app/') || /\.(apk|aab|exe|msi|ipa|tar\.gz|tgz|zip|map)$/i.test(p));
+            if (bad.length > 0) { console.error('Disallowed non-web files in builtin:', bad); process.exit(1); }
+            console.log('Verified builtin snapshot OK:', res.meta.webVersion, res.meta.fileCount, 'files');
+          "
+
           WEB_VER="$(node -e "const m=require('${RUNNER_TEMP}/builtin-summary.json'); console.log(m.webVersion)")"
           FILE_COUNT="$(node -e "const m=require('${RUNNER_TEMP}/builtin-summary.json'); console.log(m.fileCount)")"
           TOTAL_BYTES="$(node -e "const m=require('${RUNNER_TEMP}/builtin-summary.json'); console.log(m.totalBytes)")"

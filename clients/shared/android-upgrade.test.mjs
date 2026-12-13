@@ -94,6 +94,8 @@ test('prepareAndroidBuiltinSnapshot packages dist, computes SHA-256 manifest, ex
     await fs.mkdir(path.join(distDir, 'assets'), { recursive: true });
     await fs.mkdir(path.join(distDir, 'src', 'assets'), { recursive: true });
     await fs.mkdir(path.join(distDir, 'node_modules', 'bad'), { recursive: true });
+    await fs.mkdir(path.join(distDir, 'app', 'releases', '2.7.7'), { recursive: true });
+    await fs.mkdir(path.join(distDir, 'cdn-cgi', 'rum'), { recursive: true });
     await fs.writeFile(versionFile, JSON.stringify({ version: '2.7.2' }), 'utf8');
     await fs.writeFile(
       path.join(distDir, 'index.html'),
@@ -104,6 +106,9 @@ test('prepareAndroidBuiltinSnapshot packages dist, computes SHA-256 manifest, ex
     await fs.writeFile(path.join(distDir, 'assets', 'index.js.map'), '{}', 'utf8');
     await fs.writeFile(path.join(distDir, 'src', 'assets', 'avatar.png'), 'pngbytes', 'utf8');
     await fs.writeFile(path.join(distDir, 'node_modules', 'bad', 'leak.js'), 'bad', 'utf8');
+    await fs.writeFile(path.join(distDir, 'app', 'releases', '2.7.7', 'Nightcord-v2.7.7-android-release.apk'), 'apk', 'utf8');
+    await fs.writeFile(path.join(distDir, 'cdn-cgi', 'rum', 'beacon.js'), 'rum', 'utf8');
+    await fs.writeFile(path.join(distDir, 'Nightcord-v2.7.7-linux-x64.tar.gz'), 'tgz', 'utf8');
 
     const meta = await prepareAndroidBuiltinSnapshot({
       distDir,
@@ -123,6 +128,9 @@ test('prepareAndroidBuiltinSnapshot packages dist, computes SHA-256 manifest, ex
     assert.ok(meta.files['/src/assets/avatar.png']);
     assert.equal(meta.files['/assets/index.js.map'], undefined);
     assert.equal(meta.files['/node_modules/bad/leak.js'], undefined);
+    assert.equal(meta.files['/app/releases/2.7.7/Nightcord-v2.7.7-android-release.apk'], undefined);
+    assert.equal(meta.files['/cdn-cgi/rum/beacon.js'], undefined);
+    assert.equal(meta.files['/Nightcord-v2.7.7-linux-x64.tar.gz'], undefined);
 
     const checkValid = await verifyBuiltinSnapshotDir(outDir);
     assert.equal(checkValid.valid, true);

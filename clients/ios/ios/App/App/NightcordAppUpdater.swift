@@ -5,6 +5,9 @@ final class NightcordAppUpdater {
 
     static let officialSiteHost = "nightcord.esahhk.xyz"
     static let officialSiteOrigin = "https://nightcord.esahhk.xyz"
+    static let downloadSiteHost = "download.esahhk.xyz"
+    static let downloadSiteOrigin = "https://download.esahhk.xyz"
+    static let githubRawReleaseBase = "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases"
     static let officialAppUpdateManifestURL = "https://nightcord.esahhk.xyz/app/update.json"
     static let officialAppVersionManifestURL = "https://nightcord.esahhk.xyz/app/version.json"
     static let officialAppCatalogURL = "https://nightcord.esahhk.xyz/app/releases/catalog.json"
@@ -19,6 +22,7 @@ final class NightcordAppUpdater {
     private static let logger = OSLog(subsystem: "xyz.esahhk.nightcord", category: "AppUpdater")
 
     private static let allowedUpdateHosts: Set<String> = [
+        "download.esahhk.xyz",
         "nightcord.esahhk.xyz",
         "raw.githubusercontent.com",
         "github.com",
@@ -245,7 +249,38 @@ final class NightcordAppUpdater {
         task.resume()
     }
 
-    private static func extractManifestFromCatalog(_ root: [String: Any]) -> (manifest: [String: Any], officialPathURL: String?)? {
+    private static func buildEncodedReleaseURL(prefix: String, version: String, fileName: String) -> String {
+        var cleanVer = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleanVer.lowercased().hasPrefix("v") {
+            cleanVer.removeFirst()
+        }
+        let cleanFile = (fileName.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).lastPathComponent
+        guard !cleanVer.isEmpty,
+              !cleanFile.isEmpty,
+              !cleanVer.contains(".."),
+              !cleanFile.contains(".."),
+              let encVer = cleanVer.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let encFile = cleanFile.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else {
+            return ""
+        }
+        let base = prefix.hasSuffix("/") ? String(prefix.dropLast()) : prefix
+        return "\(base)/\(encVer)/\(encFile)"
+    }
+
+    static func isIosArtifact(_ raw: String) -> Bool {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "?", maxSplits: 1).first.map(String.init) ?? ""
+        let l = lower.lowercased()
+        if l.isEmpty { return true }
+        if l.hasSuffix(".apk") || l.hasSuffix(".exe") || l.hasSuffix(".msi")
+            || l.hasSuffix(".tar.gz") || l.hasSuffix(".tgz") || l.hasSuffix(".dmg")
+            || l.hasSuffix(".deb") || l.hasSuffix(".rpm") || l.hasSuffix(".appimage") {
+            return false
+        }
+        return !l.contains(".") || l.hasSuffix(".ipa")
+    }
+
+    private static func extractManifestFromCatalog(_ root: [String: Any]) -> (manifest: [String: Any], officialRelPath: String?)? {
         guard let releases = root["releases"] as? [[String: Any]], !releases.isEmpty else {
             return nil
         }
@@ -257,17 +292,17 @@ final class NightcordAppUpdater {
         guard let manifest = selected["manifest"] as? [String: Any] else {
             return nil
         }
-        var officialPathURL: String?
+        var officialRelPath: String?
         if let assets = selected["assets"] as? [[String: Any]] {
             let matched = assets.first { ($0["platform"] as? String) == "ios" && ($0["isPrimary"] as? Bool) == true }
                 ?? assets.first { ($0["platform"] as? String) == "ios" }
             if let path = (matched?["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                path.hasPrefix("/app/releases/"),
                !path.contains("..") {
-                officialPathURL = "\(officialSiteOrigin)\(path)"
+                officialRelPath = path
             }
         }
-        return (manifest, officialPathURL)
+        return (manifest, officialRelPath)
     }
 
     static func evaluateManifestData(_ data: Data, currentVersion: String) -> UpdateCheckResult {
@@ -282,10 +317,10 @@ final class NightcordAppUpdater {
         }
 
         var manifestRoot = parsed
-        var catalogAssetURL: String?
+        var catalogRelPath: String?
         if manifestRoot["platforms"] == nil, let catalog = extractManifestFromCatalog(manifestRoot) {
             manifestRoot = catalog.manifest
-            catalogAssetURL = catalog.officialPathURL
+            catalogRelPath = catalog.officialRelPath
         }
 
         guard let platforms = manifestRoot["platforms"] as? [String: Any],
@@ -323,19 +358,32 @@ final class NightcordAppUpdater {
         let forceFlag = (ios["forceUpdate"] as? Bool) ?? false
         let mandatory = forceFlag || belowMinimum
         let changelog = (ios["changelog"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawFileName = (ios["fileName"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if !rawFileName.isEmpty && !isIosArtifact(rawFileName) {
+            return continueResult(currentVersion: currentVersion, error: "Mismatched non-iOS installer artifact")
+        }
+        let fileName = rawFileName.isEmpty ? "Nightcord-v\(latestRaw)-ios.ipa" : rawFileName
 
-        let candidateStrings = [
-            ios["appStoreUrl"] as? String ?? "",
-            catalogAssetURL ?? "",
-            ios["releaseUrl"] as? String ?? "",
-            ios["downloadUrl"] as? String ?? "",
-        ]
+        var candidateStrings: [String] = [ios["appStoreUrl"] as? String ?? ""]
+        if let relPath = catalogRelPath {
+            candidateStrings.append("\(downloadSiteOrigin)\(relPath)")
+        }
+        candidateStrings.append(buildEncodedReleaseURL(prefix: "\(downloadSiteOrigin)/app/releases", version: latestRaw, fileName: fileName))
+        if let relPath = catalogRelPath {
+            candidateStrings.append("\(officialSiteOrigin)\(relPath)")
+        }
+        candidateStrings.append(buildEncodedReleaseURL(prefix: "\(officialSiteOrigin)/app/releases", version: latestRaw, fileName: fileName))
+        candidateStrings.append(buildEncodedReleaseURL(prefix: githubRawReleaseBase, version: latestRaw, fileName: fileName))
+        candidateStrings.append(ios["releaseUrl"] as? String ?? "")
+        candidateStrings.append(ios["downloadUrl"] as? String ?? "")
+
         var pickedURL: URL?
         for raw in candidateStrings {
             let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty,
                   let candidate = URL(string: trimmed),
-                  isTrustedUpdateURL(candidate, allowAppleStore: true) else {
+                  isTrustedUpdateURL(candidate, allowAppleStore: true),
+                  candidate.host?.lowercased() == "apps.apple.com" || isIosArtifact(trimmed) else {
                 continue
             }
             pickedURL = candidate

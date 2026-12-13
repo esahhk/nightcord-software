@@ -6,9 +6,14 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   APP_UPDATE_MANIFEST_URL,
+  DOWNLOAD_SITE_ORIGIN,
+  GITHUB_RAW_RELEASE_BASE,
   OFFICIAL_APP_CATALOG_URL,
   OFFICIAL_APP_UPDATE_MANIFEST_URL,
   OFFICIAL_APP_VERSION_MANIFEST_URL,
+  OFFICIAL_SITE_ORIGIN,
+  buildGithubRawReleaseUrl,
+  buildPrimaryDownloadServerUrl,
   checkAppUpdateOnLaunch,
   compareSemver,
   downloadAndVerifyInstallerWithFallback,
@@ -300,7 +305,9 @@ test('Root update.json is well-formed and strictly points to esahhk/nightcord-so
     assert.ok(parseSemver(entry.latestVersion), `Invalid semver for ${p}: ${entry.latestVersion}`);
     assert.ok(entry.downloadUrl.startsWith('https://github.com/esahhk/nightcord-software/'));
     if (p !== 'ios') {
-      assert.ok(entry.downloadUrls[0].startsWith('https://nightcord.esahhk.xyz/app/releases/'));
+      assert.ok(entry.downloadUrls[0].startsWith(`${DOWNLOAD_SITE_ORIGIN}/app/releases/`));
+      assert.ok(entry.downloadUrls.some((u) => u.startsWith(`${OFFICIAL_SITE_ORIGIN}/app/releases/`)));
+      assert.ok(entry.downloadUrls.some((u) => u.startsWith(`${GITHUB_RAW_RELEASE_BASE}/`)));
       assert.ok(entry.downloadUrls.includes(entry.downloadUrl));
     }
   }
@@ -382,18 +389,33 @@ test('App manifest checks official website (/app/update.json -> /app/version.jso
   assert.ok(visited[2].startsWith(OFFICIAL_APP_CATALOG_URL));
   assert.equal(
     res.downloadUrls[0],
-    'https://nightcord.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
+    'https://download.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
+  );
+  assert.ok(
+    res.downloadUrls.includes(
+      'https://nightcord.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
+    ),
+  );
+  assert.ok(
+    res.downloadUrls.includes(
+      'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
+    ),
   );
   assert.equal(
-    res.downloadUrls[1],
+    res.downloadUrls[res.downloadUrls.length - 1],
     'https://github.com/esahhk/nightcord-software/releases/download/v2.8.2/Nightcord-v2.8.2-android-release.apk',
   );
 });
 
-test('Installer download tries official website first and falls back to GitHub on HTML or SHA-256 mismatch', async () => {
+test('Installer download tries download.esahhk.xyz -> nightcord.esahhk.xyz -> GitHub raw -> GitHub Releases', async () => {
   const validBytes = Buffer.from('REAL-APK-BINARY-PAYLOAD');
   const validSha = crypto.createHash('sha256').update(validBytes).digest('hex');
-  const officialUrl = 'https://nightcord.esahhk.xyz/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
+  const downloadServerUrl =
+    'https://download.esahhk.xyz/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
+  const officialUrl =
+    'https://nightcord.esahhk.xyz/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
+  const githubRawUrl =
+    'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
   const githubUrl =
     'https://github.com/esahhk/nightcord-software/releases/download/v2.8.3/Nightcord-v2.8.3-android-release.apk';
 
@@ -402,13 +424,13 @@ test('Installer download tries official website first and falls back to GitHub o
   const result = await downloadAndVerifyInstallerWithFallback({
     update: {
       sha256: validSha,
-      downloadUrls: [officialUrl, githubUrl],
+      downloadUrls: [downloadServerUrl, officialUrl, githubRawUrl, githubUrl],
     },
     onDiagnosticError: (ev) => diag.push(ev),
     fetchImpl: async (url) => {
       attempts.push(url);
-      if (url === officialUrl) {
-        const corrupted = Buffer.from('corrupt-official-mirror-bytes');
+      if (url === downloadServerUrl) {
+        const corrupted = Buffer.from('corrupt-download-server-bytes');
         return {
           ok: true,
           status: 200,
@@ -416,7 +438,10 @@ test('Installer download tries official website first and falls back to GitHub o
           arrayBuffer: async () => corrupted,
         };
       }
-      if (url === githubUrl) {
+      if (url === officialUrl) {
+        return { ok: false, status: 404, headers: { get: () => 'text/plain' } };
+      }
+      if (url === githubRawUrl) {
         return {
           ok: true,
           status: 200,
@@ -428,10 +453,39 @@ test('Installer download tries official website first and falls back to GitHub o
     },
   });
 
-  assert.deepEqual(attempts, [officialUrl, githubUrl]);
-  assert.equal(result.sourceUrl, githubUrl);
+  assert.deepEqual(attempts, [downloadServerUrl, officialUrl, githubRawUrl]);
+  assert.equal(result.sourceUrl, githubRawUrl);
   assert.equal(result.fallbackUsed, true);
   assert.equal(result.sha256, validSha);
   assert.equal(diag[0].type, 'APP_UPDATE_SHA256_MISMATCH');
+  assert.equal(diag[1].type, 'APP_UPDATE_DOWNLOAD_FAILED');
+  assert.equal(isTrustedAppUpdateUrl(downloadServerUrl), true);
   assert.equal(isTrustedAppUpdateUrl(officialUrl), true);
+});
+
+test('Release URL builders encode spaces/special characters and reject mismatched platform artifacts', () => {
+  assert.equal(
+    buildPrimaryDownloadServerUrl('v2.7.7', 'Nightcord 2.7.7.apk'),
+    'https://download.esahhk.xyz/app/releases/2.7.7/Nightcord%202.7.7.apk',
+  );
+  assert.equal(
+    buildGithubRawReleaseUrl('v2.7.7', 'Nightcord 2.7.7.apk'),
+    'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.7.7/Nightcord%202.7.7.apk',
+  );
+
+  const mismatchedAndroid = makeAppUpdateJson({
+    android: {
+      fileName: 'Nightcord-v2.8.0-windows-x64-setup.exe',
+      downloadUrl:
+        'https://github.com/esahhk/nightcord-software/releases/download/v2.8.0/Nightcord-v2.8.0-windows-x64-setup.exe',
+    },
+  });
+  assert.throws(() => parseAppUpdateManifest(mismatchedAndroid, 'android'), /Mismatched/);
+
+  const mismatchedLinux = makeAppUpdateJson({
+    linux: {
+      fileName: 'Nightcord-v2.8.0-android-release.apk',
+    },
+  });
+  assert.throws(() => parseAppUpdateManifest(mismatchedLinux, 'linux'), /Mismatched/);
 });

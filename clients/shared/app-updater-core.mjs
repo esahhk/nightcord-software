@@ -7,6 +7,10 @@ import {
 
 export const OFFICIAL_SITE_HOST = 'nightcord.esahhk.xyz';
 export const OFFICIAL_SITE_ORIGIN = 'https://nightcord.esahhk.xyz';
+export const DOWNLOAD_SITE_HOST = 'download.esahhk.xyz';
+export const DOWNLOAD_SITE_ORIGIN = 'https://download.esahhk.xyz';
+export const GITHUB_RAW_RELEASE_BASE =
+  'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases';
 export const OFFICIAL_APP_UPDATE_MANIFEST_URL = 'https://nightcord.esahhk.xyz/app/update.json';
 export const OFFICIAL_APP_VERSION_MANIFEST_URL = 'https://nightcord.esahhk.xyz/app/version.json';
 export const OFFICIAL_APP_CATALOG_URL = 'https://nightcord.esahhk.xyz/app/releases/catalog.json';
@@ -21,6 +25,7 @@ export const APP_UPDATE_MANIFEST_URLS = Object.freeze([
 ]);
 
 export const ALLOWED_APP_UPDATE_HOSTS = Object.freeze([
+  DOWNLOAD_SITE_HOST,
   OFFICIAL_SITE_HOST,
   'raw.githubusercontent.com',
   'github.com',
@@ -191,13 +196,40 @@ function defaultInstallerFileName(platform, latestVersion) {
   }
 }
 
-export function buildOfficialReleaseUrl(version, fileName) {
+function normalizeReleaseParts(version, fileName) {
   const cleanVer = String(version || '').trim().replace(/^v/i, '');
   const cleanFile = path.posix.basename(String(fileName || '').trim());
   if (!cleanVer || !cleanFile || cleanFile.includes('..') || cleanVer.includes('..')) {
+    return null;
+  }
+  return {
+    encodedVer: encodeURIComponent(cleanVer),
+    encodedFile: encodeURIComponent(cleanFile),
+  };
+}
+
+export function buildPrimaryDownloadServerUrl(version, fileName) {
+  const parts = normalizeReleaseParts(version, fileName);
+  if (!parts) {
     return '';
   }
-  return `${OFFICIAL_SITE_ORIGIN}/app/releases/${encodeURIComponent(cleanVer)}/${encodeURIComponent(cleanFile)}`;
+  return `${DOWNLOAD_SITE_ORIGIN}/app/releases/${parts.encodedVer}/${parts.encodedFile}`;
+}
+
+export function buildOfficialReleaseUrl(version, fileName) {
+  const parts = normalizeReleaseParts(version, fileName);
+  if (!parts) {
+    return '';
+  }
+  return `${OFFICIAL_SITE_ORIGIN}/app/releases/${parts.encodedVer}/${parts.encodedFile}`;
+}
+
+export function buildGithubRawReleaseUrl(version, fileName) {
+  const parts = normalizeReleaseParts(version, fileName);
+  if (!parts) {
+    return '';
+  }
+  return `${GITHUB_RAW_RELEASE_BASE}/${parts.encodedVer}/${parts.encodedFile}`;
 }
 
 function extractManifestFromCatalog(parsed, platform) {
@@ -222,10 +254,40 @@ function extractManifestFromCatalog(parsed, platform) {
       selected.assets.find((a) => a && a.platform === platform && a.isPrimary) ||
       selected.assets.find((a) => a && a.platform === platform && (!entry.fileName || a.name === entry.fileName));
     if (matchedAsset && typeof matchedAsset.path === 'string' && matchedAsset.path.startsWith('/app/releases/')) {
-      entry.officialDownloadUrl = `${OFFICIAL_SITE_ORIGIN}${matchedAsset.path}`;
+      entry.catalogDownloadPath = matchedAsset.path;
+      entry.officialDownloadUrl = `${DOWNLOAD_SITE_ORIGIN}${matchedAsset.path}`;
+      entry.officialSiteMirrorUrl = `${OFFICIAL_SITE_ORIGIN}${matchedAsset.path}`;
     }
   }
   return cloned;
+}
+
+export function isInstallerArtifactForPlatform(platform, fileNameOrUrl) {
+  const lower = String(fileNameOrUrl || '').trim().toLowerCase().split('?')[0].split('#')[0];
+  if (!lower) {
+    return true;
+  }
+  switch (platform) {
+    case 'android':
+      return !/\.(exe|msi|ipa|tar\.gz|tgz|dmg|deb|rpm|appimage)$/.test(lower) &&
+        (!lower.includes('.') || lower.endsWith('.apk'));
+    case 'windows':
+      return !/\.(apk|ipa|tar\.gz|tgz|dmg|deb|rpm|appimage)$/.test(lower) &&
+        (!lower.includes('.') || lower.endsWith('.exe') || lower.endsWith('.msi'));
+    case 'linux':
+      return !/\.(apk|exe|msi|ipa|dmg)$/.test(lower) &&
+        (!lower.includes('.') ||
+          lower.endsWith('.tar.gz') ||
+          lower.endsWith('.tgz') ||
+          lower.endsWith('.appimage') ||
+          lower.endsWith('.deb') ||
+          lower.endsWith('.rpm'));
+    case 'ios':
+      return !/\.(apk|exe|msi|tar\.gz|tgz|dmg|deb|rpm|appimage)$/.test(lower) &&
+        (!lower.includes('.') || lower.endsWith('.ipa'));
+    default:
+      return false;
+  }
 }
 
 export function buildInstallerDownloadCandidates(entry) {
@@ -235,16 +297,25 @@ export function buildInstallerDownloadCandidates(entry) {
   const candidates = [];
   const pushIfTrusted = (url) => {
     const clean = typeof url === 'string' ? url.trim() : '';
-    if (clean && isTrustedAppUpdateUrl(clean) && !candidates.includes(clean)) {
+    if (
+      clean &&
+      isTrustedAppUpdateUrl(clean) &&
+      isInstallerArtifactForPlatform(entry.platform, clean) &&
+      !candidates.includes(clean)
+    ) {
       candidates.push(clean);
     }
   };
 
-  pushIfTrusted(entry.officialDownloadUrl);
   const fileName = entry.fileName || defaultInstallerFileName(entry.platform, entry.latestVersion);
-  if (entry.platform !== 'ios') {
-    pushIfTrusted(buildOfficialReleaseUrl(entry.latestVersion, fileName));
+  if (entry.catalogDownloadPath && typeof entry.catalogDownloadPath === 'string' && entry.catalogDownloadPath.startsWith('/app/releases/')) {
+    pushIfTrusted(`${DOWNLOAD_SITE_ORIGIN}${entry.catalogDownloadPath}`);
   }
+  pushIfTrusted(entry.officialDownloadUrl);
+  pushIfTrusted(buildPrimaryDownloadServerUrl(entry.latestVersion, fileName));
+  pushIfTrusted(entry.officialSiteMirrorUrl);
+  pushIfTrusted(buildOfficialReleaseUrl(entry.latestVersion, fileName));
+  pushIfTrusted(buildGithubRawReleaseUrl(entry.latestVersion, fileName));
   pushIfTrusted(entry.downloadUrl);
   return candidates;
 }
@@ -303,6 +374,9 @@ export function parseAppUpdateManifest(manifestJsonText, platform) {
     typeof entry.fileName === 'string' && entry.fileName.trim()
       ? entry.fileName.trim()
       : defaultInstallerFileName(platform, latestVersion);
+  if (!isInstallerArtifactForPlatform(platform, fileName)) {
+    throw new Error(`Mismatched installer fileName for ${platform}: ${fileName}`);
+  }
 
   const normalized = {
     platform,
@@ -311,9 +385,13 @@ export function parseAppUpdateManifest(manifestJsonText, platform) {
     forceUpdate: Boolean(entry.forceUpdate),
     changelog,
     downloadUrl,
+    catalogDownloadPath:
+      typeof entry.catalogDownloadPath === 'string' ? entry.catalogDownloadPath.trim() : '',
     officialDownloadUrl:
       officialDownloadUrl ||
-      (platform !== 'ios' ? buildOfficialReleaseUrl(latestVersion, fileName) : ''),
+      (platform !== 'ios' ? buildPrimaryDownloadServerUrl(latestVersion, fileName) : ''),
+    officialSiteMirrorUrl:
+      typeof entry.officialSiteMirrorUrl === 'string' ? entry.officialSiteMirrorUrl.trim() : '',
     releaseUrl,
     appStoreUrl,
     sha256,
@@ -376,7 +454,16 @@ export function evaluateAppUpdate(currentVersion, entry) {
 
 export function pickPlatformActionUrl(entry) {
   if (entry.platform === 'ios') {
-    for (const candidate of [entry.appStoreUrl, entry.releaseUrl, entry.downloadUrl]) {
+    const fileName = entry.fileName || defaultInstallerFileName('ios', entry.latestVersion);
+    for (const candidate of [
+      entry.appStoreUrl,
+      buildPrimaryDownloadServerUrl(entry.latestVersion, fileName),
+      entry.officialDownloadUrl,
+      buildOfficialReleaseUrl(entry.latestVersion, fileName),
+      buildGithubRawReleaseUrl(entry.latestVersion, fileName),
+      entry.releaseUrl,
+      entry.downloadUrl,
+    ]) {
       if (isTrustedAppUpdateUrl(candidate, { allowAppleStore: true })) {
         return candidate;
       }

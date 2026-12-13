@@ -856,10 +856,7 @@ pub fn resolve_cached_file(active: &ActiveBundle, request_url: &str) -> Option<(
     }
 
     let raw_path = parsed.path();
-    if raw_path == "/api" || raw_path.starts_with("/api/") {
-        return None;
-    }
-    if has_unsafe_segments(raw_path) {
+    if is_excluded_web_path(raw_path) || has_unsafe_segments(raw_path) {
         return None;
     }
 
@@ -1161,10 +1158,31 @@ pub fn normalize_same_origin_path(raw_ref: &str) -> Option<String> {
         return None;
     }
     let path = resolved.path();
-    if path == "/api" || path.starts_with("/api/") || has_unsafe_segments(path) {
+    if is_excluded_web_path(path) || has_unsafe_segments(path) {
         return None;
     }
     Some(if path.is_empty() { "/".to_string() } else { path.to_string() })
+}
+
+fn is_excluded_web_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower == "/api"
+        || lower.starts_with("/api/")
+        || lower == "/app"
+        || lower.starts_with("/app/")
+        || lower == "/admin"
+        || lower.starts_with("/admin/")
+        || lower == "/cdn-cgi"
+        || lower.starts_with("/cdn-cgi/")
+    {
+        return true;
+    }
+    [
+        ".map", ".apk", ".aab", ".exe", ".msi", ".ipa", ".tar.gz", ".tgz", ".zip", ".dmg",
+        ".deb", ".rpm", ".appimage", ".7z", ".pkg", ".tar", ".gz", ".bz2", ".xz",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 fn has_unsafe_segments(value: &str) -> bool {

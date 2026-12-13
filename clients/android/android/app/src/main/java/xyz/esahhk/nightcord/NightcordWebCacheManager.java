@@ -105,6 +105,14 @@ public class NightcordWebCacheManager {
         "\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|txt|mp3|wav|ogg|mp4|webm|wasm)$",
         Pattern.CASE_INSENSITIVE
     );
+    private static final Pattern NON_WEB_ARCHIVE_EXT_PATTERN = Pattern.compile(
+        "\\.(?:map|apk|aab|exe|msi|ipa|tar\\.gz|tgz|zip|dmg|deb|rpm|appimage|7z|pkg|tar|gz|bz2|xz|sig|asc)$",
+        Pattern.CASE_INSENSITIVE
+    );
+    private static final Pattern CRITICAL_CODE_STYLE_EXT_PATTERN = Pattern.compile(
+        "\\.(?:css|js|mjs|wasm)$",
+        Pattern.CASE_INSENSITIVE
+    );
 
     public enum Status {
         CHECKING_UPDATE,
@@ -220,6 +228,7 @@ public class NightcordWebCacheManager {
     private volatile String activeResourceSource = SOURCE_NONE;
     private volatile BuiltinMeta verifiedBuiltinMeta;
     private volatile boolean builtinChecked = false;
+    private volatile int chromiumMajorVersion = 0;
 
     public NightcordWebCacheManager(Context context) {
         this.appContext = context.getApplicationContext();
@@ -268,11 +277,27 @@ public class NightcordWebCacheManager {
         return activeVersionId;
     }
 
+    public void setChromiumMajorVersion(int chromiumMajorVersion) {
+        if (chromiumMajorVersion > 0) {
+            this.chromiumMajorVersion = chromiumMajorVersion;
+        }
+    }
+
+    public int getChromiumMajorVersion() {
+        return chromiumMajorVersion;
+    }
+
     public String getActiveWebVersion() {
         if (SOURCE_APK_BUILTIN.equals(activeResourceSource) && verifiedBuiltinMeta != null) {
             return verifiedBuiltinMeta.webVersion;
         }
-        return activeRemoteVersion != null ? activeRemoteVersion : "unknown";
+        if (activeRemoteVersion != null && !activeRemoteVersion.trim().isEmpty()) {
+            return activeRemoteVersion;
+        }
+        if (verifiedBuiltinMeta != null && verifiedBuiltinMeta.webVersion != null && !verifiedBuiltinMeta.webVersion.trim().isEmpty()) {
+            return verifiedBuiltinMeta.webVersion;
+        }
+        return activeVersionId != null && !activeVersionId.trim().isEmpty() ? activeVersionId : "unknown";
     }
 
     public String getActiveCommitSha() {
@@ -293,6 +318,7 @@ public class NightcordWebCacheManager {
 
         ensureBuiltinChecked();
         boolean hasBootableTier1OrTier3 = restoreBestVerifiedDiskVersion();
+        publishDiagnosticsSnapshot();
 
         if (!isNetworkConnected()) {
             if (hasBootableTier1OrTier3) {
@@ -716,7 +742,7 @@ public class NightcordWebCacheManager {
         if (rawPath == null || rawPath.isEmpty()) {
             rawPath = "/";
         }
-        if ("/api".equals(rawPath) || rawPath.startsWith("/api/")) {
+        if (isExcludedWebPath(rawPath)) {
             return null;
         }
 
@@ -746,6 +772,9 @@ public class NightcordWebCacheManager {
                 candidate = safeResolveInside(versionDir, "/index.html");
                 lookupPath = "/index.html";
             } else {
+                if (shouldReturnExplicit404ForMissingAsset(lookupPath)) {
+                    return buildMissingAsset404Response(lookupPath);
+                }
                 return null;
             }
         }
@@ -755,9 +784,15 @@ public class NightcordWebCacheManager {
         }
 
         try {
-            InputStream stream = new BufferedInputStream(new FileInputStream(candidate));
             String mimeType = guessMimeType(lookupPath);
             String encoding = isTextMime(mimeType) ? "utf-8" : null;
+            InputStream stream;
+            if ("text/css".equals(mimeType) && needsLegacyCssAdapt(chromiumMajorVersion)) {
+                String adapted = adaptCssForLegacyChromium(readTextFile(candidate), chromiumMajorVersion);
+                stream = new ByteArrayInputStream(adapted.getBytes(StandardCharsets.UTF_8));
+            } else {
+                stream = new BufferedInputStream(new FileInputStream(candidate));
+            }
             return new WebResourceResponse(mimeType, encoding, 200, "OK", buildResponseHeaders(mimeType, lookupPath), stream);
         } catch (IOException e) {
             recordDiagnosticError(
@@ -792,14 +827,24 @@ public class NightcordWebCacheManager {
             if (isSpaDocumentRequest(rawPath, requestHeaders) && meta.files.containsKey("/index.html")) {
                 resolvedPath = "/index.html";
             } else {
+                if (shouldReturnExplicit404ForMissingAsset(lookupPath)) {
+                    return buildMissingAsset404Response(lookupPath);
+                }
                 return null;
             }
         }
         try {
             String relAsset = BUILTIN_DIST_ROOT + resolvedPath;
-            InputStream stream = builtinProvider.openAsset(relAsset);
             String mimeType = guessMimeType(resolvedPath);
             String encoding = isTextMime(mimeType) ? "utf-8" : null;
+            InputStream stream;
+            if ("text/css".equals(mimeType) && needsLegacyCssAdapt(chromiumMajorVersion)) {
+                String cssText = new String(builtinProvider.readAllBytes(relAsset), StandardCharsets.UTF_8);
+                String adapted = adaptCssForLegacyChromium(cssText, chromiumMajorVersion);
+                stream = new ByteArrayInputStream(adapted.getBytes(StandardCharsets.UTF_8));
+            } else {
+                stream = builtinProvider.openAsset(relAsset);
+            }
             return new WebResourceResponse(mimeType, encoding, 200, "OK", buildResponseHeaders(mimeType, resolvedPath), stream);
         } catch (IOException e) {
             recordDiagnosticError(
@@ -816,12 +861,34 @@ public class NightcordWebCacheManager {
         }
     }
 
+    private boolean shouldReturnExplicit404ForMissingAsset(String lookupPath) {
+        if (lookupPath == null || lookupPath.isEmpty()) {
+            return false;
+        }
+        if (CRITICAL_CODE_STYLE_EXT_PATTERN.matcher(lookupPath).find()) {
+            return true;
+        }
+        return !isNetworkConnected() && STATIC_EXT_PATTERN.matcher(lookupPath).find();
+    }
+
+    private WebResourceResponse buildMissingAsset404Response(String assetPath) {
+        return new WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            404,
+            "Not Found",
+            buildResponseHeaders("text/plain", assetPath),
+            new ByteArrayInputStream(new byte[0])
+        );
+    }
+
     private Map<String, String> buildResponseHeaders(String mimeType, String assetPath) {
         Map<String, String> headers = new HashMap<>();
-        headers.put("Cache-Control", "no-store");
-        headers.put("Access-Control-Allow-Origin", TRUSTED_ORIGIN);
+        headers.put("Cache-Control", "no-store, no-cache, must-revalidate");
+        headers.put("Access-Control-Allow-Origin", "*");
         headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
-        headers.put("Vary", "Origin");
+        headers.put("Access-Control-Allow-Headers", "*");
+        headers.put("X-Content-Type-Options", "nosniff");
         headers.put("X-Nightcord-Cache", SOURCE_APK_BUILTIN.equals(activeResourceSource) ? "apk-builtin" : "verified-local");
         headers.put("X-Nightcord-Source", activeResourceSource);
         headers.put("X-Nightcord-Web-Version", getActiveWebVersion());
@@ -927,6 +994,7 @@ public class NightcordWebCacheManager {
                 verifiedMap.put(assetPath, expectedSha);
             }
             verifiedBuiltinMeta = new BuiltinMeta(webVer, commitSha, buildTime, verifiedMap.size(), verifiedMap);
+            publishDiagnosticsSnapshot();
             logRun(
                 NightcordDiagnostics.SEV_INFO,
                 "builtin",
@@ -1374,7 +1442,7 @@ public class NightcordWebCacheManager {
                     return null;
                 }
                 String path = resolved.getPath();
-                if (path == null || path.isEmpty() || "/api".equals(path) || path.startsWith("/api/")) {
+                if (path == null || path.isEmpty() || isExcludedWebPath(path)) {
                     return null;
                 }
                 return path;
@@ -1429,13 +1497,166 @@ public class NightcordWebCacheManager {
             if (path == null || path.isEmpty()) {
                 path = "/";
             }
-            if ("/api".equals(path) || path.startsWith("/api/") || hasUnsafeSegments(path)) {
+            if (isExcludedWebPath(path) || hasUnsafeSegments(path)) {
                 return null;
             }
             return path;
         } catch (Exception e) {
             return null;
         }
+    }
+
+    public static boolean isExcludedWebPath(String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) {
+            return false;
+        }
+        String lower = rawPath.toLowerCase(Locale.US);
+        if (
+            "/api".equals(lower) ||
+            lower.startsWith("/api/") ||
+            "/app".equals(lower) ||
+            lower.startsWith("/app/") ||
+            "/admin".equals(lower) ||
+            lower.startsWith("/admin/") ||
+            "/cdn-cgi".equals(lower) ||
+            lower.startsWith("/cdn-cgi/")
+        ) {
+            return true;
+        }
+        return NON_WEB_ARCHIVE_EXT_PATTERN.matcher(lower).find();
+    }
+
+    public static boolean needsLegacyCssAdapt(int chromiumMajorVersion) {
+        return chromiumMajorVersion > 0 && chromiumMajorVersion < 108;
+    }
+
+    public static String adaptCssForLegacyChromium(String css, int chromiumMajorVersion) {
+        if (css == null || css.isEmpty() || !needsLegacyCssAdapt(chromiumMajorVersion)) {
+            return css != null ? css : "";
+        }
+        String out = css;
+        if (chromiumMajorVersion < 99) {
+            out = unwrapCssAtLayers(out);
+        }
+        if (chromiumMajorVersion < 108) {
+            out = out.replaceAll("(\\b[0-9]+(?:\\.[0-9]+)?)(?:dvh|svh|lvh)\\b", "$1vh");
+        }
+        if (chromiumMajorVersion < 87) {
+            out = out.replaceAll("(?<![A-Za-z0-9_-])inset:\\s*0(?=[;}])", "top:0;right:0;bottom:0;left:0");
+        }
+        return out;
+    }
+
+    private static String unwrapCssAtLayers(String css) {
+        StringBuilder out = new StringBuilder(css.length());
+        int n = css.length();
+        int i = 0;
+        ArrayDeque<Boolean> layerBraceStack = new ArrayDeque<>();
+        boolean inSingle = false;
+        boolean inDouble = false;
+        boolean inComment = false;
+
+        while (i < n) {
+            char c = css.charAt(i);
+            if (inComment) {
+                out.append(c);
+                if (c == '*' && i + 1 < n && css.charAt(i + 1) == '/') {
+                    out.append('/');
+                    i += 2;
+                    inComment = false;
+                    continue;
+                }
+                i++;
+                continue;
+            }
+            if (inSingle) {
+                out.append(c);
+                if (c == '\\' && i + 1 < n) {
+                    out.append(css.charAt(i + 1));
+                    i += 2;
+                    continue;
+                }
+                if (c == '\'') {
+                    inSingle = false;
+                }
+                i++;
+                continue;
+            }
+            if (inDouble) {
+                out.append(c);
+                if (c == '\\' && i + 1 < n) {
+                    out.append(css.charAt(i + 1));
+                    i += 2;
+                    continue;
+                }
+                if (c == '"') {
+                    inDouble = false;
+                }
+                i++;
+                continue;
+            }
+            if (c == '/' && i + 1 < n && css.charAt(i + 1) == '*') {
+                inComment = true;
+                out.append("/*");
+                i += 2;
+                continue;
+            }
+            if (c == '\'') {
+                inSingle = true;
+                out.append(c);
+                i++;
+                continue;
+            }
+            if (c == '"') {
+                inDouble = true;
+                out.append(c);
+                i++;
+                continue;
+            }
+            if (c == '@' && i + 6 <= n && css.regionMatches(true, i, "@layer", 0, 6)) {
+                char next = i + 6 < n ? css.charAt(i + 6) : '\0';
+                if (Character.isWhitespace(next) || next == '{') {
+                    int j = i + 6;
+                    while (j < n) {
+                        char jc = css.charAt(j);
+                        if (jc == '{') {
+                            layerBraceStack.push(Boolean.TRUE);
+                            i = j + 1;
+                            break;
+                        }
+                        if (jc == ';') {
+                            i = j + 1;
+                            break;
+                        }
+                        j++;
+                    }
+                    if (j < n && (css.charAt(j) == '{' || css.charAt(j) == ';')) {
+                        continue;
+                    }
+                }
+            }
+            if (c == '{') {
+                layerBraceStack.push(Boolean.FALSE);
+                out.append(c);
+                i++;
+                continue;
+            }
+            if (c == '}') {
+                if (!layerBraceStack.isEmpty()) {
+                    boolean wasLayer = layerBraceStack.pop();
+                    if (wasLayer) {
+                        i++;
+                        continue;
+                    }
+                }
+                out.append(c);
+                i++;
+                continue;
+            }
+            out.append(c);
+            i++;
+        }
+        return out.toString();
     }
 
     private static boolean hasUnsafeSegments(String value) {

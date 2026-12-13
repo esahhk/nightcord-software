@@ -262,6 +262,17 @@ public class MainActivity extends BridgeActivity {
         settings.setGeolocationEnabled(false);
         settings.setJavaScriptCanOpenWindowsAutomatically(false);
         settings.setSupportMultipleWindows(false);
+        settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+
+        int chromiumMajor = detectChromiumMajorVersion(webView, settings);
+        if (chromiumMajor > 0) {
+            cacheManager.setChromiumMajorVersion(chromiumMajor);
+            diagnostics.recordRunLog(
+                NightcordDiagnostics.SEV_INFO,
+                "webview_env",
+                "检测到 WebView 内核主版本: Chromium " + chromiumMajor
+            );
+        }
 
         CookieManager cookieManager = CookieManager.getInstance();
         cookieManager.setAcceptCookie(true);
@@ -1047,6 +1058,8 @@ public class MainActivity extends BridgeActivity {
             return;
         }
         appPageLoaded.set(false);
+        webView.clearCache(true);
+        webView.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
         diagnostics.recordRunLog(
             NightcordDiagnostics.SEV_INFO,
             "webview_load",
@@ -1057,6 +1070,39 @@ public class MainActivity extends BridgeActivity {
         mainHandler.postDelayed(startupTimeoutRunnable, STARTUP_RENDER_TIMEOUT_MS);
     }
 
+    private int detectChromiumMajorVersion(WebView webView, WebSettings settings) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                android.content.pm.PackageInfo pkg = WebView.getCurrentWebViewPackage();
+                if (pkg != null && pkg.versionName != null) {
+                    diagnostics.setWebViewVersion(pkg.packageName + " " + pkg.versionName);
+                    int dot = pkg.versionName.indexOf('.');
+                    String majStr = dot > 0 ? pkg.versionName.substring(0, dot) : pkg.versionName;
+                    int maj = Integer.parseInt(majStr.replaceAll("[^0-9]", ""));
+                    if (maj > 0) {
+                        return maj;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            String ua = settings != null ? settings.getUserAgentString() : "";
+            if (ua != null) {
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile("Chrome/(\\d+)\\.").matcher(ua);
+                if (m.find()) {
+                    int maj = Integer.parseInt(m.group(1));
+                    if (diagnostics != null && "unknown".equals(diagnostics.getWebViewVersionLabel())) {
+                        diagnostics.setWebViewVersion("WebView Chrome/" + maj);
+                    }
+                    return maj;
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return 0;
+    }
+
     private void waitForWebUiPaintedAndHide(WebView webView, int attempt) {
         if (appPageLoaded.get() || webView == null || isFinishing() || isDestroyed()) {
             return;
@@ -1064,25 +1110,45 @@ public class MainActivity extends BridgeActivity {
         webView.evaluateJavascript(
             "(function(){try{" +
             "var r=document.getElementById('root');" +
-            "if(!r||document.readyState==='loading'){return JSON.stringify({ready:false,reason:'dom_loading'});}" +
+            "if(!r||document.readyState==='loading'){return JSON.stringify({ready:false,cssReady:false,reason:'dom_loading'});}" +
             "var rect=r.getBoundingClientRect();" +
             "var hasChildren=r.childElementCount>0;" +
             "var hasText=(r.innerText||'').trim().length>0;" +
             "var hasUiNode=!!r.querySelector('canvas,svg,input,textarea,button,img,video,audio');" +
-            "var ready=!!(hasChildren&&rect.width>0&&rect.height>0&&(hasText||hasUiNode)&&!window.__ncLastFatalReactError);" +
-            "return JSON.stringify({ready:ready,childCount:r.childElementCount,w:rect.width,h:rect.height,fatalError:window.__ncLastFatalReactError||''});" +
-            "}catch(e){return JSON.stringify({ready:false,reason:String(e)});}})()",
+            "var cssReady=false;" +
+            "if(document.body){" +
+            "var probe=document.createElement('div');" +
+            "probe.className='hidden';" +
+            "probe.style.cssText='position:fixed;left:-9999px;pointer-events:none;';" +
+            "document.body.appendChild(probe);" +
+            "var disp=window.getComputedStyle(probe).display;" +
+            "document.body.removeChild(probe);" +
+            "var hasRules=false;" +
+            "for(var i=0;i<document.styleSheets.length;i++){" +
+            "try{var sh=document.styleSheets[i];if(sh&&sh.cssRules&&sh.cssRules.length>0){hasRules=true;break;}}catch(se){hasRules=true;break;}" +
+            "}" +
+            "cssReady=(disp==='none')&&hasRules;" +
+            "}" +
+            "var ready=!!(hasChildren&&cssReady&&rect.width>0&&rect.height>0&&(hasText||hasUiNode)&&!window.__ncLastFatalReactError);" +
+            "return JSON.stringify({ready:ready,hasChildren:hasChildren,cssReady:cssReady,sheetCount:document.styleSheets.length,childCount:r.childElementCount,w:rect.width,h:rect.height,fatalError:window.__ncLastFatalReactError||''});" +
+            "}catch(e){return JSON.stringify({ready:false,cssReady:false,reason:String(e)});}})()",
             value -> {
                 if (appPageLoaded.get() || isFinishing() || isDestroyed()) {
                     return;
                 }
                 boolean ready = false;
+                boolean hasChildren = false;
+                boolean cssReady = false;
+                int sheetCount = 0;
                 String fatalReactErr = "";
                 try {
                     if (value != null && !value.equals("null")) {
                         String rawJson = value.startsWith("\"") ? new org.json.JSONTokener(value).nextValue().toString() : value;
                         org.json.JSONObject obj = new org.json.JSONObject(rawJson);
                         ready = obj.optBoolean("ready", false);
+                        hasChildren = obj.optBoolean("hasChildren", false);
+                        cssReady = obj.optBoolean("cssReady", false);
+                        sheetCount = obj.optInt("sheetCount", 0);
                         fatalReactErr = obj.optString("fatalError", "");
                     }
                 } catch (Exception ignored) {
@@ -1092,11 +1158,17 @@ public class MainActivity extends BridgeActivity {
                     diagnostics.recordRunLog(
                         NightcordDiagnostics.SEV_INFO,
                         "render_ready",
-                        "React 挂载及首屏渲染完成，关闭启动遮罩"
+                        "React 挂载与样式表生效完成，关闭启动遮罩"
                     );
                     webView.postDelayed(this::hideBootOverlayIfReady, 60L);
                 } else if (!fatalReactErr.isEmpty()) {
                     handleStartupRenderFailure("REACT_RENDER_CRASH", "前端组件渲染崩溃", fatalReactErr);
+                } else if (hasChildren && !cssReady && attempt >= 45) {
+                    handleStartupRenderFailure(
+                        "WEB_CSS_NOT_APPLIED",
+                        "页面样式表未生效",
+                        "React DOM 已挂载但 CSS 样式规则未能正常应用 (stylesheets=" + sheetCount + ")，已阻止展示无样式界面。"
+                    );
                 } else if (attempt < 150) {
                     mainHandler.postDelayed(() -> waitForWebUiPaintedAndHide(webView, attempt + 1), 80L);
                 }
@@ -1661,6 +1733,52 @@ public class MainActivity extends BridgeActivity {
         };
     }
 
+    private static boolean isCloudflareAnalyticsNoiseUrl(Uri uri) {
+        if (uri == null) {
+            return false;
+        }
+        String host = uri.getHost();
+        if (host != null) {
+            String lowerHost = host.toLowerCase(Locale.US);
+            if ("cloudflareinsights.com".equals(lowerHost) || lowerHost.endsWith(".cloudflareinsights.com")) {
+                return true;
+            }
+        }
+        String path = uri.getPath();
+        if (path != null) {
+            String lowerPath = path.toLowerCase(Locale.US);
+            if (lowerPath.startsWith("/cdn-cgi/rum")) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static WebResourceResponse buildSilencedCloudflareResponse(Uri uri) {
+        String path = uri != null && uri.getPath() != null ? uri.getPath().toLowerCase(Locale.US) : "";
+        java.util.Map<String, String> headers = new java.util.HashMap<>();
+        headers.put("Cache-Control", "no-store");
+        headers.put("Access-Control-Allow-Origin", "*");
+        if (path.endsWith(".js")) {
+            return new WebResourceResponse(
+                "application/javascript",
+                "utf-8",
+                200,
+                "OK",
+                headers,
+                new java.io.ByteArrayInputStream("/* cloudflare-insights bypassed */".getBytes(java.nio.charset.StandardCharsets.UTF_8))
+            );
+        }
+        return new WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            204,
+            "No Content",
+            headers,
+            new java.io.ByteArrayInputStream(new byte[0])
+        );
+    }
+
     private class NightcordWebViewClient extends BridgeWebViewClient {
 
         NightcordWebViewClient(Bridge bridge) {
@@ -1670,10 +1788,14 @@ public class MainActivity extends BridgeActivity {
         @Override
         public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
             if (request != null) {
+                Uri reqUri = request.getUrl();
+                if (isCloudflareAnalyticsNoiseUrl(reqUri)) {
+                    return buildSilencedCloudflareResponse(reqUri);
+                }
                 String method = request.getMethod();
                 if ("GET".equalsIgnoreCase(method) || "HEAD".equalsIgnoreCase(method) || "OPTIONS".equalsIgnoreCase(method)) {
                     WebResourceResponse cached = cacheManager.resolveCachedResponse(
-                        request.getUrl(),
+                        reqUri,
                         request.getRequestHeaders(),
                         method
                     );
@@ -1748,6 +1870,9 @@ public class MainActivity extends BridgeActivity {
                 return;
             }
             Uri uri = request.getUrl();
+            if (!request.isForMainFrame() && isCloudflareAnalyticsNoiseUrl(uri)) {
+                return;
+            }
             String urlStr = uri != null ? uri.toString() : "";
             int code = error.getErrorCode();
             String desc = error.getDescription() != null ? error.getDescription().toString() : "WebResourceError";
@@ -1781,8 +1906,11 @@ public class MainActivity extends BridgeActivity {
             if (request == null || errorResponse == null) {
                 return;
             }
-            int status = errorResponse.getStatusCode();
             Uri uri = request.getUrl();
+            if (!request.isForMainFrame() && isCloudflareAnalyticsNoiseUrl(uri)) {
+                return;
+            }
+            int status = errorResponse.getStatusCode();
             String urlStr = uri != null ? uri.toString() : "";
             boolean isMain = request.isForMainFrame();
             diagnostics.recordError(
@@ -2850,8 +2978,10 @@ public class MainActivity extends BridgeActivity {
             "var diag=window.__nightcordDiagnostics;" +
             "if(!diag){return;}" +
             "function safeStr(v){try{return String(v==null?'':v);}catch(e){return '';}}" +
+            "function isTelemetryNoiseUrl(u){var s=safeStr(u).toLowerCase();return s.indexOf('cloudflareinsights.com')>=0||s.indexOf('/cdn-cgi/rum')>=0;}" +
             "function rootEmpty(){try{var r=document.getElementById('root');return !r||r.childElementCount===0;}catch(e){return false;}}" +
             "function report(type,sev,mod,title,msg,loc,stack,url,httpStatus){" +
+            "if(isTelemetryNoiseUrl(url)){return;}" +
             "try{diag.reportWebError(TOKEN,safeStr(type),safeStr(sev),safeStr(mod),safeStr(title),safeStr(msg),safeStr(loc),safeStr(stack),safeStr(url),Number(httpStatus)||0);}catch(e){}" +
             "}" +
             "window.__nightcordOpenDiagnostics=function(){try{diag.openDiagnostics(TOKEN);}catch(e){}};" +
@@ -2868,6 +2998,7 @@ public class MainActivity extends BridgeActivity {
             "var tag=t.tagName.toUpperCase();" +
             "if(tag==='SCRIPT'||tag==='LINK'||tag==='IMG'||tag==='VIDEO'||tag==='AUDIO'){" +
             "var assetUrl=t.src||t.href||'';" +
+            "if(isTelemetryNoiseUrl(assetUrl)){return;}" +
             "var isCritical=(tag==='SCRIPT'||tag==='LINK');" +
             "if(isCritical&&rootEmpty()){window.__ncLastFatalReactError='核心资源加载失败: '+assetUrl;}" +
             "report('WEB_RESOURCE_LOAD_ERROR',isCritical?'ERROR':'WARN','WebResource','静态资源加载失败 ('+tag+')','加载资源失败: '+assetUrl,location.href,'',assetUrl,0);" +
@@ -2894,6 +3025,7 @@ public class MainActivity extends BridgeActivity {
             "var origFetch=window.fetch.bind(window);" +
             "window.fetch=function(input,init){" +
             "var reqUrl=(typeof input==='string')?input:(input&&input.url?input.url:'');" +
+            "if(isTelemetryNoiseUrl(reqUrl)){return Promise.resolve(new Response('',{status:204,statusText:'No Content'}));}" +
             "return origFetch(input,init).then(function(resp){" +
             "if(resp&&!resp.ok){" +
             "report('WEB_FETCH_HTTP_ERROR',resp.status>=500?'ERROR':'WARN','WebNetwork','网络请求返回 HTTP '+resp.status,reqUrl+' -> HTTP '+resp.status,location.href,'',reqUrl,resp.status);" +

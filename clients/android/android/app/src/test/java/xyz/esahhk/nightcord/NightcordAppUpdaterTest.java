@@ -60,9 +60,24 @@ public class NightcordAppUpdaterTest {
         assertEquals(NightcordAppUpdater.Status.OPTIONAL_UPDATE, rOpt.status);
         assertTrue(rOpt.updateAvailable);
         assertFalse(rOpt.mandatory);
-        assertEquals(2, rOpt.downloadUrls.size());
-        assertTrue(rOpt.downloadUrls.get(0).startsWith("https://nightcord.esahhk.xyz/app/releases/2.8.0/"));
-        assertEquals(apkUrl, rOpt.downloadUrls.get(1));
+        assertEquals(4, rOpt.downloadUrls.size());
+        assertTrue(rOpt.downloadUrls.get(0).startsWith("https://download.esahhk.xyz/app/releases/2.8.0/"));
+        assertTrue(rOpt.downloadUrls.get(1).startsWith("https://nightcord.esahhk.xyz/app/releases/2.8.0/"));
+        assertTrue(
+            rOpt.downloadUrls.get(2).startsWith(
+                "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.0/"
+            )
+        );
+        assertEquals(apkUrl, rOpt.downloadUrls.get(3));
+        assertTrue(
+            NightcordAppUpdater.isTrustedAppUpdateUrl(
+                "https://download.esahhk.xyz/app/releases/2.8.0/Nightcord-v2.8.0-android-release.apk"
+            )
+        );
+        assertEquals(
+            "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.7.7/Nightcord%202.7.7.apk",
+            NightcordAppUpdater.buildGithubRawReleaseUrl("v2.7.7", "Nightcord 2.7.7.apk")
+        );
 
         String minForceJson = manifestJson("2.8.0", "2.7.5", false, sha, apkUrl);
         NightcordAppUpdater.UpdateCheckResult rMinForce = NightcordAppUpdater.evaluateManifestJson(minForceJson, "2.7.0");
@@ -125,8 +140,9 @@ public class NightcordAppUpdaterTest {
                         NightcordAppUpdater.DownloadProgressListener listener
                     ) throws IOException {
                         downloadRequests.add(url);
-                        if (url.startsWith("https://nightcord.esahhk.xyz/")) {
-                            // Website returns SPA HTML or corrupted stream -> must fall back to GitHub
+                        if (url.startsWith("https://download.esahhk.xyz/")
+                            || url.startsWith("https://nightcord.esahhk.xyz/")) {
+                            // Mirrors return SPA HTML or 404 -> must fall back to GitHub raw
                             Files.write(partFile.toPath(), "<!doctype html><html>404</html>".getBytes(StandardCharsets.UTF_8));
                             return partFile;
                         }
@@ -147,9 +163,14 @@ public class NightcordAppUpdaterTest {
             File apk = updater.downloadAndVerifyApk(check, null);
             assertTrue(apk.isFile());
             assertTrue(NightcordAppUpdater.verifyFileSha256(apk, validSha));
-            assertEquals(2, downloadRequests.size());
-            assertTrue(downloadRequests.get(0).startsWith("https://nightcord.esahhk.xyz/app/releases/2.8.0/"));
-            assertEquals(githubApkUrl, downloadRequests.get(1));
+            assertEquals(3, downloadRequests.size());
+            assertTrue(downloadRequests.get(0).startsWith("https://download.esahhk.xyz/app/releases/2.8.0/"));
+            assertTrue(downloadRequests.get(1).startsWith("https://nightcord.esahhk.xyz/app/releases/2.8.0/"));
+            assertTrue(
+                downloadRequests.get(2).startsWith(
+                    "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.0/"
+                )
+            );
         } finally {
             deleteDir(tmpDir);
         }
@@ -259,6 +280,77 @@ public class NightcordAppUpdaterTest {
             File verifiedApk = updater.downloadAndVerifyApk(check, null);
             assertTrue(verifiedApk.isFile());
             assertTrue(NightcordAppUpdater.verifyFileSha256(verifiedApk, validSha));
+        } finally {
+            deleteDir(tmpDir);
+        }
+    }
+
+    @Test
+    public void preservesPartialApkForResumableDownloadAndRejectsCrossPlatformArtifacts() throws Exception {
+        File tmpDir = Files.createTempDirectory("nc-app-upd-resume").toFile();
+        try {
+            File updatesDir = new File(tmpDir, "updates");
+            NightcordDiagnostics diag = NightcordDiagnostics.createForTesting(
+                new File(tmpDir, "diag"), "2.7.0", 1L, "Android 15", "TestDevice"
+            );
+
+            final byte[] part1 = "PK\u0003\u0004first-half-".getBytes(StandardCharsets.UTF_8);
+            final byte[] part2 = "second-half-apk".getBytes(StandardCharsets.UTF_8);
+            final byte[] fullApk = new byte[part1.length + part2.length];
+            System.arraycopy(part1, 0, fullApk, 0, part1.length);
+            System.arraycopy(part2, 0, fullApk, part1.length, part2.length);
+            final String fullSha = sha256Hex(fullApk);
+
+            assertFalse(NightcordAppUpdater.isAndroidApkArtifact("Nightcord-v2.8.0-windows-x64-setup.exe"));
+            assertFalse(NightcordAppUpdater.isAndroidApkArtifact("Nightcord-v2.8.0-linux-x64.tar.gz"));
+            assertTrue(NightcordAppUpdater.isAndroidApkArtifact("Nightcord-v2.8.0-android-release.apk"));
+
+            final int[] callCount = new int[] { 0 };
+            NightcordAppUpdater updater = new NightcordAppUpdater(
+                updatesDir,
+                "2.7.0",
+                NightcordAppUpdater.APP_UPDATE_MANIFEST_URL,
+                diag,
+                new NightcordAppUpdater.Transport() {
+                    @Override
+                    public byte[] fetchManifestBytes(String url) {
+                        return manifestJson(
+                            "2.8.0",
+                            "2.7.0",
+                            false,
+                            fullSha,
+                            "https://github.com/esahhk/nightcord-software/releases/download/v2.8.0/Nightcord-v2.8.0-android-release.apk"
+                        ).getBytes(StandardCharsets.UTF_8);
+                    }
+
+                    @Override
+                    public File downloadToFile(
+                        String url,
+                        File partFile,
+                        long expectedSize,
+                        NightcordAppUpdater.DownloadProgressListener listener
+                    ) throws IOException {
+                        callCount[0]++;
+                        if (callCount[0] == 1) {
+                            Files.write(partFile.toPath(), part1);
+                            throw new IOException("Simulated mid-stream socket reset");
+                        }
+                        byte[] existing = Files.readAllBytes(partFile.toPath());
+                        assertArrayEquals(part1, existing);
+                        byte[] combined = new byte[existing.length + part2.length];
+                        System.arraycopy(existing, 0, combined, 0, existing.length);
+                        System.arraycopy(part2, 0, combined, existing.length, part2.length);
+                        Files.write(partFile.toPath(), combined);
+                        return partFile;
+                    }
+                }
+            );
+
+            NightcordAppUpdater.UpdateCheckResult check = updater.checkOnceOnLaunch();
+            File finalApk = updater.downloadAndVerifyApk(check, null);
+            assertTrue(finalApk.isFile());
+            assertTrue(NightcordAppUpdater.verifyFileSha256(finalApk, fullSha));
+            assertEquals(2, callCount[0]);
         } finally {
             deleteDir(tmpDir);
         }

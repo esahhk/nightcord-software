@@ -24,6 +24,24 @@ export const CORE_NIGHTCORD_PATHS = [
 
 const STATIC_EXT_RE =
   /\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|txt|mp3|wav|ogg|mp4|webm|wasm)$/i;
+const NON_WEB_ARCHIVE_EXT_RE =
+  /\.(?:map|apk|aab|exe|msi|ipa|tar\.gz|tgz|zip|dmg|deb|rpm|appimage|7z|pkg|tar|gz|bz2|xz)$/i;
+
+function isExcludedWebBundlePath(pathname) {
+  if (typeof pathname !== 'string' || !pathname) return true;
+  const lower = pathname.toLowerCase();
+  return (
+    lower === '/api' ||
+    lower.startsWith('/api/') ||
+    lower === '/app' ||
+    lower.startsWith('/app/') ||
+    lower === '/admin' ||
+    lower.startsWith('/admin/') ||
+    lower === '/cdn-cgi' ||
+    lower.startsWith('/cdn-cgi/') ||
+    NON_WEB_ARCHIVE_EXT_RE.test(lower)
+  );
+}
 
 export function buildCacheBustedUrl(baseUrl, now = Date.now(), nonce = Math.random().toString(36).slice(2, 8)) {
   const url = new URL(baseUrl);
@@ -191,7 +209,7 @@ export function normalizeSameOriginPath(rawRef, baseUrl = `${TRUSTED_ORIGIN}/`) 
   }
 
   const pathname = resolved.pathname || '/';
-  if (pathname.startsWith('/api/') || pathname === '/api') return null;
+  if (isExcludedWebBundlePath(pathname)) return null;
   if (pathname.includes('..') || pathname.includes('\\')) return null;
 
   // Reject explicit caller-supplied cross-directory traversal like /assets/../../etc/passwd
@@ -359,6 +377,9 @@ export async function verifyBuiltinSnapshotDir(builtinRootDir) {
       return { valid: false, reason: 'Invalid builtin-meta.json schema' };
     }
     for (const [assetPath, expectedSha] of Object.entries(meta.files)) {
+      if (isExcludedWebBundlePath(assetPath)) {
+        return { valid: false, reason: `Non-web artifact disallowed in builtin snapshot: ${assetPath}` };
+      }
       const diskPath = safeResolveInVersionDir(distDir, assetPath);
       if (!diskPath) return { valid: false, reason: `Unsafe builtin path: ${assetPath}` };
       const bytes = await fs.readFile(diskPath);

@@ -19,6 +19,21 @@ const EXCLUDED_NAMES = new Set([
   'package-lock.json',
 ]);
 
+const EXCLUDED_DIR_PREFIXES = ['/app', '/admin', '/cdn-cgi'];
+const EXCLUDED_FILE_EXT_RE =
+  /\.(?:map|apk|aab|exe|msi|ipa|tar\.gz|tgz|zip|dmg|deb|rpm|appimage|7z|pkg|tar|gz|bz2|xz|sig|asc)$/i;
+
+export function isExcludedBuiltinPath(relPosix) {
+  if (typeof relPosix !== 'string' || !relPosix) {
+    return true;
+  }
+  const lower = relPosix.toLowerCase();
+  if (EXCLUDED_DIR_PREFIXES.some((prefix) => lower === prefix || lower.startsWith(`${prefix}/`))) {
+    return true;
+  }
+  return EXCLUDED_FILE_EXT_RE.test(lower);
+}
+
 async function collectFiles(dir, rootDir, results = []) {
   const entries = await fs.readdir(dir, { withFileTypes: true });
   for (const entry of entries) {
@@ -26,13 +41,16 @@ async function collectFiles(dir, rootDir, results = []) {
       continue;
     }
     const full = path.join(dir, entry.name);
+    const relPosix = '/' + path.relative(rootDir, full).split(path.sep).join('/');
     if (entry.isDirectory()) {
-      await collectFiles(full, rootDir, results);
-    } else if (entry.isFile()) {
-      if (entry.name.endsWith('.map')) {
+      if (isExcludedBuiltinPath(relPosix)) {
         continue;
       }
-      const relPosix = '/' + path.relative(rootDir, full).split(path.sep).join('/');
+      await collectFiles(full, rootDir, results);
+    } else if (entry.isFile()) {
+      if (isExcludedBuiltinPath(relPosix)) {
+        continue;
+      }
       results.push({ full, relPosix });
     }
   }

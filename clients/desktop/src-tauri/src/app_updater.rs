@@ -9,6 +9,10 @@ use url::Url;
 
 pub const OFFICIAL_SITE_HOST: &str = "nightcord.esahhk.xyz";
 pub const OFFICIAL_SITE_ORIGIN: &str = "https://nightcord.esahhk.xyz";
+pub const DOWNLOAD_SITE_HOST: &str = "download.esahhk.xyz";
+pub const DOWNLOAD_SITE_ORIGIN: &str = "https://download.esahhk.xyz";
+pub const GITHUB_RAW_RELEASE_BASE: &str =
+    "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases";
 pub const OFFICIAL_APP_UPDATE_MANIFEST_URL: &str =
     "https://nightcord.esahhk.xyz/app/update.json";
 pub const OFFICIAL_APP_VERSION_MANIFEST_URL: &str =
@@ -206,7 +210,8 @@ pub fn is_trusted_update_url(raw: &str) -> bool {
     };
     matches!(
         host.to_ascii_lowercase().as_str(),
-        "nightcord.esahhk.xyz"
+        "download.esahhk.xyz"
+            | "nightcord.esahhk.xyz"
             | "raw.githubusercontent.com"
             | "github.com"
             | "objects.githubusercontent.com"
@@ -258,7 +263,7 @@ pub fn sanitize_installer_filename(raw: &str, fallback: &str) -> String {
     }
 }
 
-pub fn build_official_release_url(version: &str, file_name: &str) -> String {
+fn build_encoded_release_url(base_origin: &str, version: &str, file_name: &str) -> String {
     let clean_ver = version.trim().trim_start_matches(|c| c == 'v' || c == 'V');
     let clean_file = Path::new(file_name.trim())
         .file_name()
@@ -276,11 +281,88 @@ pub fn build_official_release_url(version: &str, file_name: &str) -> String {
     {
         return String::new();
     }
-    format!("{OFFICIAL_SITE_ORIGIN}/app/releases/{clean_ver}/{clean_file}")
+    let Ok(mut url) = Url::parse(base_origin) else {
+        return String::new();
+    };
+    if let Ok(mut segments) = url.path_segments_mut() {
+        segments.pop_if_empty();
+        segments.push(clean_ver);
+        segments.push(clean_file);
+    } else {
+        return String::new();
+    }
+    url.to_string()
+}
+
+pub fn build_primary_download_server_url(version: &str, file_name: &str) -> String {
+    build_encoded_release_url(&format!("{DOWNLOAD_SITE_ORIGIN}/app/releases"), version, file_name)
+}
+
+pub fn build_official_release_url(version: &str, file_name: &str) -> String {
+    build_encoded_release_url(&format!("{OFFICIAL_SITE_ORIGIN}/app/releases"), version, file_name)
+}
+
+pub fn build_github_raw_release_url(version: &str, file_name: &str) -> String {
+    build_encoded_release_url(GITHUB_RAW_RELEASE_BASE, version, file_name)
+}
+
+pub fn is_installer_artifact_for_platform(platform: &str, raw: &str) -> bool {
+    let clean = raw
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if clean.is_empty() {
+        return true;
+    }
+    match platform {
+        "windows" => {
+            !clean.ends_with(".apk")
+                && !clean.ends_with(".ipa")
+                && !clean.ends_with(".tar.gz")
+                && !clean.ends_with(".tgz")
+                && !clean.ends_with(".dmg")
+                && !clean.ends_with(".deb")
+                && !clean.ends_with(".rpm")
+                && !clean.ends_with(".appimage")
+                && (!clean.contains('.') || clean.ends_with(".exe") || clean.ends_with(".msi"))
+        }
+        "linux" => {
+            !clean.ends_with(".apk")
+                && !clean.ends_with(".exe")
+                && !clean.ends_with(".msi")
+                && !clean.ends_with(".ipa")
+                && !clean.ends_with(".dmg")
+                && (!clean.contains('.')
+                    || clean.ends_with(".tar.gz")
+                    || clean.ends_with(".tgz")
+                    || clean.ends_with(".appimage")
+                    || clean.ends_with(".deb")
+                    || clean.ends_with(".rpm"))
+        }
+        "android" => {
+            !clean.ends_with(".exe")
+                && !clean.ends_with(".msi")
+                && !clean.ends_with(".ipa")
+                && !clean.ends_with(".tar.gz")
+                && !clean.ends_with(".tgz")
+                && (!clean.contains('.') || clean.ends_with(".apk"))
+        }
+        "ios" => {
+            !clean.ends_with(".exe")
+                && !clean.ends_with(".msi")
+                && !clean.ends_with(".apk")
+                && !clean.ends_with(".tar.gz")
+                && !clean.ends_with(".tgz")
+                && (!clean.contains('.') || clean.ends_with(".ipa"))
+        }
+        _ => false,
+    }
 }
 
 pub fn build_installer_download_candidates(
-    official_catalog_url: Option<&str>,
+    official_catalog_rel_path: Option<&str>,
     github_download_url: &str,
     platform: &str,
     latest_version: &str,
@@ -291,18 +373,31 @@ pub fn build_installer_download_candidates(
         let clean = candidate.trim();
         if !clean.is_empty()
             && is_trusted_update_url(clean)
+            && is_installer_artifact_for_platform(platform, clean)
             && !out.iter().any(|existing| existing == clean)
         {
             out.push(clean.to_string());
         }
     };
 
-    if let Some(catalog_url) = official_catalog_url {
-        push_unique(catalog_url);
+    if let Some(rel_path) = official_catalog_rel_path {
+        if rel_path.starts_with("https://") {
+            push_unique(rel_path);
+        } else if rel_path.starts_with("/app/releases/") {
+            push_unique(&format!("{DOWNLOAD_SITE_ORIGIN}{rel_path}"));
+        }
     }
     if platform != "ios" {
-        let inferred_official = build_official_release_url(latest_version, file_name);
-        push_unique(&inferred_official);
+        push_unique(&build_primary_download_server_url(latest_version, file_name));
+    }
+    if let Some(rel_path) = official_catalog_rel_path {
+        if rel_path.starts_with("/app/releases/") {
+            push_unique(&format!("{OFFICIAL_SITE_ORIGIN}{rel_path}"));
+        }
+    }
+    if platform != "ios" {
+        push_unique(&build_official_release_url(latest_version, file_name));
+        push_unique(&build_github_raw_release_url(latest_version, file_name));
     }
     push_unique(github_download_url);
     out
@@ -344,7 +439,7 @@ fn extract_manifest_from_catalog(
         .map(str::trim)
         .unwrap_or("");
 
-    let official_asset_url = selected
+    let official_asset_rel_path = selected
         .get("assets")
         .and_then(|a| a.as_array())
         .and_then(|assets| {
@@ -366,9 +461,9 @@ fn extract_manifest_from_catalog(
         .and_then(|asset| asset.get("path").and_then(|p| p.as_str()))
         .map(str::trim)
         .filter(|path| path.starts_with("/app/releases/") && !path.contains(".."))
-        .map(|path| format!("{OFFICIAL_SITE_ORIGIN}{path}"));
+        .map(ToString::to_string);
 
-    Some((manifest, official_asset_url))
+    Some((manifest, official_asset_rel_path))
 }
 
 pub fn record_updater_diagnostic(diag_dir: &Path, code: &str, severity: &str, detail: &str) {
@@ -447,6 +542,15 @@ pub fn parse_and_evaluate_manifest_with_source(
         format!("Nightcord-v{}-linux-x64.tar.gz", entry.latest_version.trim())
     };
     let safe_file_name = sanitize_installer_filename(&entry.file_name, &fallback_name);
+    if !is_installer_artifact_for_platform(platform, &safe_file_name)
+        || (!entry.download_url.trim().is_empty()
+            && !is_installer_artifact_for_platform(platform, &entry.download_url))
+    {
+        return Err(format!(
+            "Mismatched installer artifact for {platform}: {} / {}",
+            safe_file_name, entry.download_url
+        ));
+    }
 
     let download_urls = build_installer_download_candidates(
         official_catalog_url.as_deref(),
@@ -661,10 +765,58 @@ pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<String, Str
     }
 }
 
+fn parse_content_range_header(header: &str) -> Option<(u64, Option<u64>)> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("bytes ")
+        .or_else(|| trimmed.strip_prefix("BYTES "))?;
+    let (range_part, total_part) = rest.split_once('/')?;
+    let (start_str, end_str) = range_part.split_once('-')?;
+    let start = start_str.trim().parse::<u64>().ok()?;
+    let end = end_str.trim().parse::<u64>().ok()?;
+    if end < start {
+        return None;
+    }
+    let total = if total_part.trim() == "*" {
+        None
+    } else {
+        Some(total_part.trim().parse::<u64>().ok()?)
+    };
+    Some((start, total))
+}
+
+fn parse_content_range_total(header: &str) -> Option<u64> {
+    let trimmed = header.trim();
+    let rest = trimmed
+        .strip_prefix("bytes */")
+        .or_else(|| trimmed.strip_prefix("BYTES */"))?;
+    rest.trim().parse::<u64>().ok()
+}
+
+fn meta_matches_update(meta_path: &Path, update: &AvailableAppUpdate) -> bool {
+    let Ok(content) = fs::read_to_string(meta_path) else {
+        return false;
+    };
+    let mut lines = content.lines();
+    let ver = lines.next().unwrap_or("").trim();
+    let sha = lines.next().unwrap_or("").trim();
+    ver == update.latest_version.trim() && sha.eq_ignore_ascii_case(update.sha256.trim())
+}
+
+fn write_part_meta(meta_path: &Path, update: &AvailableAppUpdate) {
+    let body = format!(
+        "{}\n{}\n",
+        update.latest_version.trim(),
+        update.sha256.trim().to_ascii_lowercase()
+    );
+    let _ = fs::write(meta_path, body);
+}
+
 fn download_candidate_to_part<F>(
     agent: &ureq::Agent,
     candidate_url: &str,
     tmp_path: &Path,
+    meta_path: &Path,
     expected_size: u64,
     expected_sha256: &str,
     source_label: &str,
@@ -673,186 +825,310 @@ fn download_candidate_to_part<F>(
 where
     F: FnMut(&str, u32, &str),
 {
-    let mut current_url = Url::parse(candidate_url).map_err(|e| {
-        (
-            format!("安装包地址无效: {e}"),
-            "APP_UPDATE_DOWNLOAD_FAILED",
-            false,
-        )
-    })?;
-    let mut final_resp = None;
+    let mut existing_offset = fs::metadata(tmp_path)
+        .ok()
+        .map(|m| m.len())
+        .filter(|&len| len > 0 && len < MAX_INSTALLER_BYTES)
+        .unwrap_or(0);
+    if existing_offset > 0 && expected_size > 0 && existing_offset > expected_size {
+        let _ = fs::remove_file(tmp_path);
+        existing_offset = 0;
+    }
 
-    for _ in 0..6 {
-        if !is_trusted_update_url(current_url.as_str()) {
-            return Err((
-                format!(
-                    "重定向到不受信任的下载域名: {}",
-                    current_url.host_str().unwrap_or("")
-                ),
+    for _range_pass in 0..2 {
+        let mut current_url = Url::parse(candidate_url).map_err(|e| {
+            (
+                format!("安装包地址无效: {e}"),
                 "APP_UPDATE_DOWNLOAD_FAILED",
                 false,
-            ));
-        }
-        let resp = agent
-            .get(current_url.as_str())
-            .set("User-Agent", UPDATER_USER_AGENT)
-            .set("Cache-Control", "no-cache")
-            .call()
-            .map_err(|err| match err {
+            )
+        })?;
+        let mut final_resp = None;
+        let mut reset_range_and_retry = false;
+
+        for _ in 0..6 {
+            if !is_trusted_update_url(current_url.as_str()) {
+                return Err((
+                    format!(
+                        "重定向到不受信任的下载域名: {}",
+                        current_url.host_str().unwrap_or("")
+                    ),
+                    "APP_UPDATE_DOWNLOAD_FAILED",
+                    false,
+                ));
+            }
+            let mut req = agent
+                .get(current_url.as_str())
+                .set("User-Agent", UPDATER_USER_AGENT)
+                .set("Cache-Control", "no-cache");
+            if existing_offset > 0 {
+                req = req.set("Range", &format!("bytes={existing_offset}-"));
+            }
+            let resp = req.call().map_err(|err| match err {
                 ureq::Error::Transport(t) => (
                     format!("下载安装包网络异常 ({source_label}): {t}"),
                     "APP_UPDATE_DOWNLOAD_FAILED",
                     true,
                 ),
-                ureq::Error::Status(code, _) => (
-                    format!("下载服务器返回 HTTP {code} ({source_label})"),
-                    "APP_UPDATE_DOWNLOAD_FAILED",
-                    false,
-                ),
-            })?;
+                ureq::Error::Status(code, resp) => {
+                    if code == 416 && existing_offset > 0 {
+                        if let Some(total) =
+                            resp.header("Content-Range").and_then(parse_content_range_total)
+                        {
+                            if total == existing_offset {
+                                return (
+                                    "RANGE_ALREADY_COMPLETE".to_string(),
+                                    "APP_UPDATE_DOWNLOAD_RESUME",
+                                    false,
+                                );
+                            }
+                        } else if expected_size > 0 && existing_offset == expected_size {
+                            return (
+                                "RANGE_ALREADY_COMPLETE".to_string(),
+                                "APP_UPDATE_DOWNLOAD_RESUME",
+                                false,
+                            );
+                        }
+                        return (
+                            "RANGE_416_RESET".to_string(),
+                            "APP_UPDATE_DOWNLOAD_RESUME",
+                            false,
+                        );
+                    }
+                    (
+                        format!("下载服务器返回 HTTP {code} ({source_label})"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        code >= 500,
+                    )
+                }
+            });
 
-        if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
-            let Some(loc) = resp.header("Location") else {
-                return Err((
-                    "下载重定向缺少目标地址".to_string(),
-                    "APP_UPDATE_DOWNLOAD_FAILED",
-                    false,
-                ));
+            let resp = match resp {
+                Ok(r) => r,
+                Err((ref msg, _, _)) if msg == "RANGE_ALREADY_COMPLETE" => {
+                    on_progress("verifying", 94, "正在校验断点缓存安装包 SHA-256 完整性…");
+                    match verify_file_sha256(tmp_path, expected_sha256) {
+                        Ok(_) => return Ok(()),
+                        Err(reason) => {
+                            let _ = fs::remove_file(tmp_path);
+                            let _ = fs::remove_file(meta_path);
+                            return Err((
+                                format!("断点安装包安全校验失败 ({source_label})：{reason}"),
+                                "APP_UPDATE_SHA256_MISMATCH",
+                                false,
+                            ));
+                        }
+                    }
+                }
+                Err((ref msg, _, _)) if msg == "RANGE_416_RESET" => {
+                    let _ = fs::remove_file(tmp_path);
+                    existing_offset = 0;
+                    reset_range_and_retry = true;
+                    break;
+                }
+                Err(other) => return Err(other),
             };
-            current_url = current_url.join(loc).map_err(|e| {
+
+            if matches!(resp.status(), 301 | 302 | 303 | 307 | 308) {
+                let Some(loc) = resp.header("Location") else {
+                    return Err((
+                        "下载重定向缺少目标地址".to_string(),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        false,
+                    ));
+                };
+                current_url = current_url.join(loc).map_err(|e| {
+                    (
+                        format!("下载重定向地址无效: {e}"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        false,
+                    )
+                })?;
+                continue;
+            }
+            if resp.status() != 200 && resp.status() != 206 {
+                return Err((
+                    format!("下载服务器返回 HTTP {} ({source_label})", resp.status()),
+                    "APP_UPDATE_DOWNLOAD_FAILED",
+                    resp.status() >= 500,
+                ));
+            }
+            if let Some(ct) = resp.header("Content-Type") {
+                let lower_ct = ct.to_ascii_lowercase();
+                if lower_ct.contains("text/html") || lower_ct.contains("application/xhtml+xml") {
+                    return Err((
+                        format!("下载源返回 HTML 页面而非安装包 ({source_label})"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        false,
+                    ));
+                }
+            }
+            final_resp = Some(resp);
+            break;
+        }
+
+        if reset_range_and_retry {
+            continue;
+        }
+
+        let resp = final_resp.ok_or((
+            "下载重定向次数过多".to_string(),
+            "APP_UPDATE_DOWNLOAD_FAILED",
+            false,
+        ))?;
+
+        let status = resp.status();
+        let header_len = resp
+            .header("Content-Length")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0);
+        let content_range_hdr = resp.header("Content-Range").map(ToString::to_string);
+
+        let (append_mode, start_offset, content_len) = if status == 206 && existing_offset > 0 {
+            let parsed_range = content_range_hdr
+                .as_deref()
+                .and_then(parse_content_range_header);
+            match parsed_range {
+                Some((start, total_opt)) if start == existing_offset => {
+                    let total = total_opt
+                        .or_else(|| header_len.map(|h| start + h))
+                        .unwrap_or(expected_size);
+                    (true, start, total)
+                }
+                _ => {
+                    let _ = fs::remove_file(tmp_path);
+                    existing_offset = 0;
+                    continue;
+                }
+            }
+        } else {
+            (false, 0u64, header_len.unwrap_or(expected_size))
+        };
+
+        if content_len > MAX_INSTALLER_BYTES {
+            return Err((
+                "远程安装包大小超出安全上限".to_string(),
+                "APP_UPDATE_DOWNLOAD_FAILED",
+                false,
+            ));
+        }
+
+        let mut out_file = if append_mode {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(tmp_path)
+                .map_err(|e| {
+                    (
+                        format!("无法追加写入本地断点文件: {e}"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        false,
+                    )
+                })?
+        } else {
+            fs::File::create(tmp_path).map_err(|e| {
                 (
-                    format!("下载重定向地址无效: {e}"),
+                    format!("无法写入本地安装包文件: {e}"),
                     "APP_UPDATE_DOWNLOAD_FAILED",
                     false,
                 )
-            })?;
-            continue;
-        }
-        if resp.status() != 200 {
-            return Err((
-                format!("下载服务器返回 HTTP {} ({source_label})", resp.status()),
-                "APP_UPDATE_DOWNLOAD_FAILED",
-                false,
-            ));
-        }
-        if let Some(ct) = resp.header("Content-Type") {
-            let lower_ct = ct.to_ascii_lowercase();
-            if lower_ct.contains("text/html") || lower_ct.contains("application/xhtml+xml") {
+            })?
+        };
+
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded = start_offset;
+        let mut last_reported_pct = if content_len > 0 && start_offset > 0 {
+            ((start_offset.saturating_mul(90)) / content_len).min(90) as u32
+        } else {
+            0u32
+        };
+        let mut checked_first_chunk = append_mode;
+
+        loop {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = out_file.flush();
+                    drop(out_file);
+                    // Preserve partial .part bytes for HTTP Range resume!
+                    return Err((
+                        format!("读取安装包流失败 ({source_label}，已保留断点 {downloaded} 字节): {e}"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        true,
+                    ));
+                }
+            };
+            if !checked_first_chunk {
+                checked_first_chunk = true;
+                if looks_like_html_payload(&buf[..n], None) {
+                    drop(out_file);
+                    let _ = fs::remove_file(tmp_path);
+                    let _ = fs::remove_file(meta_path);
+                    return Err((
+                        format!("下载内容为 HTML 兜底页面而非安装包 ({source_label})"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        false,
+                    ));
+                }
+            }
+            downloaded += n as u64;
+            if downloaded > MAX_INSTALLER_BYTES {
+                drop(out_file);
+                let _ = fs::remove_file(tmp_path);
+                let _ = fs::remove_file(meta_path);
                 return Err((
-                    format!("下载源返回 HTML 页面而非安装包 ({source_label})"),
+                    "下载数据超过 512MB 上限，已中止".to_string(),
                     "APP_UPDATE_DOWNLOAD_FAILED",
                     false,
                 ));
             }
+            if let Err(e) = out_file.write_all(&buf[..n]) {
+                let _ = out_file.flush();
+                return Err((
+                    format!("写入安装包失败: {e}"),
+                    "APP_UPDATE_DOWNLOAD_FAILED",
+                    false,
+                ));
+            }
+            if content_len > 0 {
+                let pct = ((downloaded.saturating_mul(90)) / content_len).min(90) as u32;
+                if pct > last_reported_pct {
+                    last_reported_pct = pct;
+                    let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                    let mb_total = content_len as f64 / (1024.0 * 1024.0);
+                    on_progress(
+                        "downloading",
+                        pct,
+                        &format!("正在从{source_label}下载 ({mb_done:.1} / {mb_total:.1} MB)…"),
+                    );
+                }
+            }
         }
-        final_resp = Some(resp);
-        break;
+
+        let _ = out_file.flush();
+        drop(out_file);
+
+        on_progress("verifying", 94, "正在校验安装包 SHA-256 完整性…");
+        if let Err(reason) = verify_file_sha256(tmp_path, expected_sha256) {
+            let _ = fs::remove_file(tmp_path);
+            let _ = fs::remove_file(meta_path);
+            return Err((
+                format!("安装包安全校验失败 ({source_label})：{reason}"),
+                "APP_UPDATE_SHA256_MISMATCH",
+                false,
+            ));
+        }
+
+        return Ok(());
     }
 
-    let resp = final_resp.ok_or((
-        "下载重定向次数过多".to_string(),
+    Err((
+        format!("安装包断点续传重试失败 ({source_label})"),
         "APP_UPDATE_DOWNLOAD_FAILED",
         false,
-    ))?;
-
-    let content_len = resp
-        .header("Content-Length")
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(expected_size);
-    if content_len > MAX_INSTALLER_BYTES {
-        return Err((
-            "远程安装包大小超出安全上限".to_string(),
-            "APP_UPDATE_DOWNLOAD_FAILED",
-            false,
-        ));
-    }
-
-    let _ = fs::remove_file(tmp_path);
-    let mut out_file = fs::File::create(tmp_path).map_err(|e| {
-        (
-            format!("无法写入本地安装包文件: {e}"),
-            "APP_UPDATE_DOWNLOAD_FAILED",
-            false,
-        )
-    })?;
-
-    let mut reader = resp.into_reader();
-    let mut buf = [0u8; 64 * 1024];
-    let mut downloaded = 0u64;
-    let mut last_reported_pct = 0u32;
-    let mut checked_first_chunk = false;
-
-    loop {
-        let n = match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) => {
-                let _ = fs::remove_file(tmp_path);
-                return Err((
-                    format!("读取安装包流失败 ({source_label}): {e}"),
-                    "APP_UPDATE_DOWNLOAD_FAILED",
-                    true,
-                ));
-            }
-        };
-        if !checked_first_chunk {
-            checked_first_chunk = true;
-            if looks_like_html_payload(&buf[..n], None) {
-                let _ = fs::remove_file(tmp_path);
-                return Err((
-                    format!("下载内容为 HTML 兜底页面而非安装包 ({source_label})"),
-                    "APP_UPDATE_DOWNLOAD_FAILED",
-                    false,
-                ));
-            }
-        }
-        downloaded += n as u64;
-        if downloaded > MAX_INSTALLER_BYTES {
-            let _ = fs::remove_file(tmp_path);
-            return Err((
-                "下载数据超过 512MB 上限，已中止".to_string(),
-                "APP_UPDATE_DOWNLOAD_FAILED",
-                false,
-            ));
-        }
-        if let Err(e) = out_file.write_all(&buf[..n]) {
-            let _ = fs::remove_file(tmp_path);
-            return Err((
-                format!("写入安装包失败: {e}"),
-                "APP_UPDATE_DOWNLOAD_FAILED",
-                false,
-            ));
-        }
-        if content_len > 0 {
-            let pct = ((downloaded.saturating_mul(90)) / content_len).min(90) as u32;
-            if pct > last_reported_pct {
-                last_reported_pct = pct;
-                let mb_done = downloaded as f64 / (1024.0 * 1024.0);
-                let mb_total = content_len as f64 / (1024.0 * 1024.0);
-                on_progress(
-                    "downloading",
-                    pct,
-                    &format!("正在从{source_label}下载 ({mb_done:.1} / {mb_total:.1} MB)…"),
-                );
-            }
-        }
-    }
-
-    let _ = out_file.flush();
-    drop(out_file);
-
-    on_progress("verifying", 94, "正在校验安装包 SHA-256 完整性…");
-    if let Err(reason) = verify_file_sha256(tmp_path, expected_sha256) {
-        let _ = fs::remove_file(tmp_path);
-        return Err((
-            format!("安装包安全校验失败 ({source_label})：{reason}"),
-            "APP_UPDATE_SHA256_MISMATCH",
-            false,
-        ));
-    }
-
-    Ok(())
+    ))
 }
 
 pub fn download_and_verify_installer<F>(
@@ -890,8 +1166,27 @@ where
     fs::create_dir_all(dest_dir).map_err(|e| format!("无法创建临时更新目录: {e}"))?;
     let safe_name = sanitize_installer_filename(&update.file_name, "Nightcord-update.exe");
     let final_path = dest_dir.join(&safe_name);
+    if final_path.is_file() && verify_file_sha256(&final_path, &update.sha256).is_ok() {
+        on_progress("launching", 100, "检测到已校验的安装包，正在启动安装程序…");
+        return Ok(final_path);
+    }
+
     let tmp_path = dest_dir.join(format!("{safe_name}.part"));
-    let _ = fs::remove_file(&tmp_path);
+    let meta_path = dest_dir.join(format!("{safe_name}.part.meta"));
+    if tmp_path.is_file() {
+        if !meta_matches_update(&meta_path, update) {
+            let _ = fs::remove_file(&tmp_path);
+            let _ = fs::remove_file(&meta_path);
+        } else if verify_file_sha256(&tmp_path, &update.sha256).is_ok() {
+            let _ = fs::remove_file(&meta_path);
+            let _ = fs::remove_file(&final_path);
+            if fs::rename(&tmp_path, &final_path).is_ok() {
+                on_progress("launching", 100, "断点缓存校验通过，正在启动安装程序…");
+                return Ok(final_path);
+            }
+        }
+    }
+    write_part_meta(&meta_path, update);
 
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
@@ -907,8 +1202,13 @@ where
             errors.push(format!("{candidate_url}: untrusted host"));
             continue;
         }
-        let is_official = candidate_url.contains(OFFICIAL_SITE_HOST);
-        let source_label = if is_official { "官网源" } else { "GitHub 源" };
+        let source_label = if candidate_url.contains(DOWNLOAD_SITE_HOST) {
+            "主下载源(download.esahhk.xyz)"
+        } else if candidate_url.contains(OFFICIAL_SITE_HOST) {
+            "官网备用源"
+        } else {
+            "GitHub 备用源"
+        };
         if idx == 0 {
             on_progress(
                 "downloading",
@@ -919,16 +1219,18 @@ where
             on_progress(
                 "downloading",
                 2,
-                &format!("主下载源不可用，正在自动回退至{source_label}…"),
+                &format!("当前下载源不可用，正在自动切换至{source_label}…"),
             );
         }
 
         let max_tries = 2;
         for retry in 0..max_tries {
+            let before_len = fs::metadata(&tmp_path).ok().map(|m| m.len()).unwrap_or(0);
             match download_candidate_to_part(
                 &agent,
                 candidate_url,
                 &tmp_path,
+                &meta_path,
                 update.expected_size,
                 &update.sha256,
                 source_label,
@@ -956,12 +1258,14 @@ where
                         "WARN",
                         &format!("{candidate_url}: {err_msg}"),
                     );
+                    let after_len = fs::metadata(&tmp_path).ok().map(|m| m.len()).unwrap_or(0);
                     if is_transport && retry + 1 < max_tries {
-                        on_progress(
-                            "downloading",
-                            2,
-                            &format!("{source_label}连接超时，正在重试…"),
-                        );
+                        let msg = if after_len > before_len || after_len > 0 {
+                            format!("{source_label}连接中断，正在断点续传重试…")
+                        } else {
+                            format!("{source_label}连接超时，正在重试…")
+                        };
+                        on_progress("downloading", 2, &msg);
                         continue;
                     }
                     errors.push(format!("{candidate_url}: {err_msg}"));
@@ -975,12 +1279,12 @@ where
     }
 
     if !downloaded_ok {
-        let _ = fs::remove_file(&tmp_path);
         let summary = format!("所有下载源均失败：{}", errors.join(" | "));
         record_updater_diagnostic(diag_dir, "APP_UPDATE_DOWNLOAD_FAILED", "ERROR", &summary);
         return Err(summary);
     }
 
+    let _ = fs::remove_file(&meta_path);
     let _ = fs::remove_file(&final_path);
     fs::rename(&tmp_path, &final_path).map_err(|e| {
         let _ = fs::remove_file(&tmp_path);
@@ -1056,7 +1360,9 @@ mod tests {
         assert_eq!(
             opt_res.download_urls,
             vec![
+                "https://download.esahhk.xyz/app/releases/2.8.0/Nightcord-v2.8.0-windows-x64-setup.exe".to_string(),
                 "https://nightcord.esahhk.xyz/app/releases/2.8.0/Nightcord-v2.8.0-windows-x64-setup.exe".to_string(),
+                "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.0/Nightcord-v2.8.0-windows-x64-setup.exe".to_string(),
                 url.to_string(),
             ]
         );
@@ -1126,8 +1432,10 @@ mod tests {
         assert_eq!(res.source_url, OFFICIAL_APP_CATALOG_URL);
         assert_eq!(
             res.download_urls[0],
-            "https://nightcord.esahhk.xyz/app/releases/2.8.1/custom-mirror-setup.exe"
+            "https://download.esahhk.xyz/app/releases/2.8.1/custom-mirror-setup.exe"
         );
+        assert!(res.download_urls.iter().any(|u| u
+            == "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe"));
         assert_eq!(
             res.download_urls.last().unwrap(),
             "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe"
@@ -1143,8 +1451,13 @@ mod tests {
         )
         .is_err());
 
+        assert!(is_trusted_update_url("https://download.esahhk.xyz/app/releases/2.7.7/Nightcord.exe"));
         assert!(is_trusted_update_url("https://nightcord.esahhk.xyz/app/releases/2.7.6/Nightcord.exe"));
         assert!(!is_trusted_update_url("http://nightcord.esahhk.xyz/app/update.json"));
+        assert!(!is_installer_artifact_for_platform("windows", "Nightcord-v2.7.7-android-release.apk"));
+        assert!(is_installer_artifact_for_platform("linux", "Nightcord-v2.7.7-linux-x64.tar.gz"));
+        assert!(parse_content_range_header("bytes 1024-2047/4096") == Some((1024, Some(4096))));
+        assert!(parse_content_range_total("bytes */4096") == Some(4096));
 
         let sha = "b".repeat(64);
         let evil = sample_manifest(

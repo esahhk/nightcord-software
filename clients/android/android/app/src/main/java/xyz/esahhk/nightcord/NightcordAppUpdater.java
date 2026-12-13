@@ -34,6 +34,10 @@ public class NightcordAppUpdater {
 
     public static final String OFFICIAL_SITE_HOST = "nightcord.esahhk.xyz";
     public static final String OFFICIAL_SITE_ORIGIN = "https://nightcord.esahhk.xyz";
+    public static final String DOWNLOAD_SITE_HOST = "download.esahhk.xyz";
+    public static final String DOWNLOAD_SITE_ORIGIN = "https://download.esahhk.xyz";
+    public static final String GITHUB_RAW_RELEASE_BASE =
+        "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases";
     public static final String OFFICIAL_APP_UPDATE_MANIFEST_URL =
         "https://nightcord.esahhk.xyz/app/update.json";
     public static final String OFFICIAL_APP_VERSION_MANIFEST_URL =
@@ -382,7 +386,8 @@ public class NightcordAppUpdater {
                 return false;
             }
             String lower = host.toLowerCase(Locale.US);
-            return OFFICIAL_SITE_HOST.equals(lower)
+            return DOWNLOAD_SITE_HOST.equals(lower)
+                || OFFICIAL_SITE_HOST.equals(lower)
                 || "raw.githubusercontent.com".equals(lower)
                 || "github.com".equals(lower)
                 || "objects.githubusercontent.com".equals(lower)
@@ -410,7 +415,15 @@ public class NightcordAppUpdater {
             || head.startsWith("<?xml");
     }
 
-    public static String buildOfficialReleaseUrl(String version, String fileName) {
+    private static String encodePathSegment(String raw) {
+        try {
+            return URLEncoder.encode(raw, "UTF-8").replace("+", "%20");
+        } catch (Exception e) {
+            return raw;
+        }
+    }
+
+    private static String buildEncodedReleaseUrl(String prefix, String version, String fileName) {
         if (version == null || fileName == null) {
             return "";
         }
@@ -422,15 +435,47 @@ public class NightcordAppUpdater {
         if (cleanVer.isEmpty() || safeFile.isEmpty() || cleanVer.contains("..")) {
             return "";
         }
-        try {
-            return OFFICIAL_SITE_ORIGIN
-                + "/app/releases/"
-                + URLEncoder.encode(cleanVer, "UTF-8").replace("+", "%20")
-                + "/"
-                + URLEncoder.encode(safeFile, "UTF-8").replace("+", "%20");
-        } catch (Exception e) {
-            return OFFICIAL_SITE_ORIGIN + "/app/releases/" + cleanVer + "/" + safeFile;
+        String base = prefix.endsWith("/") ? prefix.substring(0, prefix.length() - 1) : prefix;
+        return base + "/" + encodePathSegment(cleanVer) + "/" + encodePathSegment(safeFile);
+    }
+
+    public static String buildPrimaryDownloadServerUrl(String version, String fileName) {
+        return buildEncodedReleaseUrl(DOWNLOAD_SITE_ORIGIN + "/app/releases", version, fileName);
+    }
+
+    public static String buildOfficialReleaseUrl(String version, String fileName) {
+        return buildEncodedReleaseUrl(OFFICIAL_SITE_ORIGIN + "/app/releases", version, fileName);
+    }
+
+    public static String buildGithubRawReleaseUrl(String version, String fileName) {
+        return buildEncodedReleaseUrl(GITHUB_RAW_RELEASE_BASE, version, fileName);
+    }
+
+    public static boolean isAndroidApkArtifact(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return true;
         }
+        String lower = raw.trim().toLowerCase(Locale.US);
+        int qIdx = lower.indexOf('?');
+        if (qIdx >= 0) {
+            lower = lower.substring(0, qIdx);
+        }
+        int hIdx = lower.indexOf('#');
+        if (hIdx >= 0) {
+            lower = lower.substring(0, hIdx);
+        }
+        if (lower.endsWith(".exe")
+            || lower.endsWith(".msi")
+            || lower.endsWith(".ipa")
+            || lower.endsWith(".tar.gz")
+            || lower.endsWith(".tgz")
+            || lower.endsWith(".dmg")
+            || lower.endsWith(".deb")
+            || lower.endsWith(".rpm")
+            || lower.endsWith(".appimage")) {
+            return false;
+        }
+        return !lower.contains(".") || lower.endsWith(".apk");
     }
 
     public static String sanitizeApkFilename(String raw, String fallback) {
@@ -519,7 +564,7 @@ public class NightcordAppUpdater {
             throw new IllegalArgumentException("Expected JSON manifest, received HTML fallback");
         }
         JSONObject root = new JSONObject(jsonText);
-        String catalogAssetPath = "";
+        String catalogRelPath = "";
         if (!root.has("platforms") && root.has("releases")) {
             JSONArray releases = root.optJSONArray("releases");
             if (releases != null && releases.length() > 0) {
@@ -546,8 +591,9 @@ public class NightcordAppUpdater {
                             if (a != null && "android".equalsIgnoreCase(a.optString("platform", ""))) {
                                 String p = a.optString("path", "").trim();
                                 String name = a.optString("name", "").trim().toLowerCase(Locale.US);
-                                if (p.startsWith("/app/releases/") && (a.optBoolean("isPrimary", false) || name.endsWith(".apk"))) {
-                                    catalogAssetPath = OFFICIAL_SITE_ORIGIN + p;
+                                if (p.startsWith("/app/releases/") && !p.contains("..")
+                                    && (a.optBoolean("isPrimary", false) || name.endsWith(".apk"))) {
+                                    catalogRelPath = p;
                                     if (a.optBoolean("isPrimary", false)) {
                                         break;
                                     }
@@ -614,15 +660,29 @@ public class NightcordAppUpdater {
         String sha256 = android.optString("sha256", "").trim().toLowerCase(Locale.US);
         String changelog = android.optString("changelog", "").trim();
         long size = Math.max(0L, android.optLong("size", 0L));
+        String rawFileName = android.optString("fileName", "").trim();
+        if (!rawFileName.isEmpty() && !isAndroidApkArtifact(rawFileName)) {
+            throw new IllegalArgumentException("Mismatched non-Android artifact fileName: " + rawFileName);
+        }
         String fileName = sanitizeApkFilename(
-            android.optString("fileName", ""),
+            rawFileName,
             "Nightcord-v" + latestRaw + "-android-release.apk"
         );
+        if (!githubDownloadUrl.isEmpty() && !isAndroidApkArtifact(githubDownloadUrl)) {
+            throw new IllegalArgumentException("Mismatched non-Android artifact downloadUrl: " + githubDownloadUrl);
+        }
 
         List<String> downloadCandidates = new ArrayList<>();
-        addTrustedCandidate(downloadCandidates, catalogAssetPath);
+        if (!catalogRelPath.isEmpty()) {
+            addTrustedCandidate(downloadCandidates, DOWNLOAD_SITE_ORIGIN + catalogRelPath);
+        }
         addTrustedCandidate(downloadCandidates, explicitOfficial);
+        addTrustedCandidate(downloadCandidates, buildPrimaryDownloadServerUrl(latestRaw, fileName));
+        if (!catalogRelPath.isEmpty()) {
+            addTrustedCandidate(downloadCandidates, OFFICIAL_SITE_ORIGIN + catalogRelPath);
+        }
         addTrustedCandidate(downloadCandidates, buildOfficialReleaseUrl(latestRaw, fileName));
+        addTrustedCandidate(downloadCandidates, buildGithubRawReleaseUrl(latestRaw, fileName));
         addTrustedCandidate(downloadCandidates, githubDownloadUrl);
 
         if (!githubDownloadUrl.isEmpty() && !isTrustedAppUpdateUrl(githubDownloadUrl)) {
@@ -661,8 +721,77 @@ public class NightcordAppUpdater {
             return;
         }
         String trimmed = candidate.trim();
-        if (!trimmed.isEmpty() && isTrustedAppUpdateUrl(trimmed) && !target.contains(trimmed)) {
+        if (!trimmed.isEmpty()
+            && isTrustedAppUpdateUrl(trimmed)
+            && isAndroidApkArtifact(trimmed)
+            && !target.contains(trimmed)) {
             target.add(trimmed);
+        }
+    }
+
+    private static void deletePartFiles(File partFile, File metaFile) {
+        if (partFile != null && partFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            partFile.delete();
+        }
+        if (metaFile != null && metaFile.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            metaFile.delete();
+        }
+    }
+
+    private static JSONObject readPartMeta(File metaFile) {
+        if (metaFile == null || !metaFile.isFile()) {
+            return null;
+        }
+        try (InputStream in = new FileInputStream(metaFile)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[2048];
+            int total = 0;
+            int n;
+            while ((n = in.read(buf)) != -1) {
+                total += n;
+                if (total > 16384) {
+                    return null;
+                }
+                out.write(buf, 0, n);
+            }
+            return new JSONObject(new String(out.toByteArray(), StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private static void writePartMeta(File metaFile, UpdateCheckResult update, String activeUrl) {
+        if (metaFile == null || update == null) {
+            return;
+        }
+        try (FileOutputStream out = new FileOutputStream(metaFile, false)) {
+            JSONObject obj = new JSONObject();
+            obj.put("version", update.latestVersion != null ? update.latestVersion : "");
+            obj.put("sha256", update.sha256 != null ? update.sha256 : "");
+            obj.put("fileName", update.fileName != null ? update.fileName : "");
+            obj.put("expectedSize", update.expectedSize);
+            obj.put("url", activeUrl != null ? activeUrl : "");
+            obj.put("updatedAtMs", System.currentTimeMillis());
+            out.write(obj.toString().getBytes(StandardCharsets.UTF_8));
+            out.flush();
+        } catch (Exception ignored) {
+        }
+    }
+
+    private static final class HtmlPayloadException extends IOException {
+        HtmlPayloadException(String msg) {
+            super(msg);
+        }
+    }
+
+    private static final class HttpStatusException extends IOException {
+        final int statusCode;
+
+        HttpStatusException(int statusCode, String msg) {
+            super(msg);
+            this.statusCode = statusCode;
         }
     }
 
@@ -719,58 +848,146 @@ public class NightcordAppUpdater {
             }
 
             File partFile = new File(updatesDir, safeName + ".part");
+            File partMetaFile = new File(updatesDir, safeName + ".part.meta");
+
+            if (partFile.exists()) {
+                JSONObject meta = readPartMeta(partMetaFile);
+                boolean metaMatches = meta != null
+                    && update.sha256.equalsIgnoreCase(meta.optString("sha256", ""))
+                    && (update.latestVersion == null || update.latestVersion.equals(meta.optString("version", "")));
+                if (!metaMatches || partFile.length() <= 0L || partFile.length() > MAX_APK_BYTES) {
+                    deletePartFiles(partFile, partMetaFile);
+                } else {
+                    try {
+                        if (verifyFileSha256(partFile, update.sha256)) {
+                            deletePartFiles(null, partMetaFile);
+                            if (partFile.renameTo(finalApk)) {
+                                if (progressListener != null) {
+                                    progressListener.onProgress(finalApk.length(), finalApk.length(), 100);
+                                }
+                                return finalApk;
+                            }
+                        }
+                    } catch (Exception ignored) {
+                    }
+                    recordDiag(
+                        "APP_UPDATE_DOWNLOAD_RESUME",
+                        NightcordDiagnostics.SEV_INFO,
+                        "检测到未完成的 APK 断点缓存",
+                        "将尝试从已下载的 " + partFile.length() + " 字节继续断点续传下载。",
+                        null,
+                        candidates.get(0)
+                    );
+                }
+            } else if (partMetaFile.exists()) {
+                deletePartFiles(null, partMetaFile);
+            }
+
             List<String> attemptErrors = new ArrayList<>();
             boolean hadShaMismatch = false;
 
             for (String candidateUrl : candidates) {
-                //noinspection ResultOfMethodCallIgnored
-                partFile.delete();
-                try {
-                    transport.downloadToFile(candidateUrl, partFile, update.expectedSize, progressListener);
-                    byte[] magic = readFileHeader(partFile, 256);
-                    if (looksLikeHtmlPayload(magic)) {
-                        throw new IOException("下载源返回网页 HTML 回退页面而非 APK 安装包");
-                    }
-                    if (!verifyFileSha256(partFile, update.sha256)) {
-                        hadShaMismatch = true;
-                        throw new IOException("APK 文件 SHA-256 校验不匹配");
-                    }
-                    if (finalApk.exists()) {
-                        //noinspection ResultOfMethodCallIgnored
-                        finalApk.delete();
-                    }
-                    if (!partFile.renameTo(finalApk)) {
-                        throw new IOException("无法保存校验通过的安装包文件");
-                    }
-                    if (!attemptErrors.isEmpty()) {
+                int maxTries = 2;
+                for (int attempt = 0; attempt < maxTries; attempt++) {
+                    long beforeLen = partFile.isFile() ? partFile.length() : 0L;
+                    writePartMeta(partMetaFile, update, candidateUrl);
+                    try {
+                        transport.downloadToFile(candidateUrl, partFile, update.expectedSize, progressListener);
+                        byte[] magic = readFileHeader(partFile, 256);
+                        if (looksLikeHtmlPayload(magic)) {
+                            throw new HtmlPayloadException("下载源返回网页 HTML 回退页面而非 APK 安装包");
+                        }
+                        if (!verifyFileSha256(partFile, update.sha256)) {
+                            hadShaMismatch = true;
+                            deletePartFiles(partFile, partMetaFile);
+                            throw new IOException("APK 文件 SHA-256 校验不匹配");
+                        }
+                        if (finalApk.exists()) {
+                            //noinspection ResultOfMethodCallIgnored
+                            finalApk.delete();
+                        }
+                        if (!partFile.renameTo(finalApk)) {
+                            throw new IOException("无法保存校验通过的安装包文件");
+                        }
+                        deletePartFiles(null, partMetaFile);
+                        if (!attemptErrors.isEmpty()) {
+                            recordDiag(
+                                "APP_UPDATE_DOWNLOAD_FALLBACK",
+                                NightcordDiagnostics.SEV_INFO,
+                                "APK 下载已切换备用源",
+                                "已自动切换下载源并完成 SHA-256 校验 (" + candidateUrl + ")。前置失败: " + joinErrors(attemptErrors),
+                                null,
+                                candidateUrl
+                            );
+                        }
+                        return finalApk;
+                    } catch (NoSuchAlgorithmException e) {
+                        deletePartFiles(partFile, partMetaFile);
+                        throw new IOException("设备不支持 SHA-256 校验", e);
+                    } catch (HtmlPayloadException e) {
+                        deletePartFiles(partFile, partMetaFile);
+                        attemptErrors.add(candidateUrl + ": " + e.getMessage());
                         recordDiag(
-                            "APP_UPDATE_DOWNLOAD_FALLBACK",
-                            NightcordDiagnostics.SEV_INFO,
-                            "APK 下载已切换备用源",
-                            "已自动切换下载源并完成 SHA-256 校验 (" + candidateUrl + ")。前置失败: " + joinErrors(attemptErrors),
-                            null,
+                            "APP_UPDATE_DOWNLOAD_FAILED",
+                            NightcordDiagnostics.SEV_WARN,
+                            "下载源返回 HTML 页面，切换备用源",
+                            e.getMessage(),
+                            e,
                             candidateUrl
                         );
+                        break;
+                    } catch (HttpStatusException e) {
+                        // HTTP 404/410/403/5xx did not overwrite partial bytes unless no meta existed; switch mirror
+                        attemptErrors.add(candidateUrl + ": " + e.getMessage());
+                        recordDiag(
+                            "APP_UPDATE_DOWNLOAD_FAILED",
+                            NightcordDiagnostics.SEV_WARN,
+                            "下载服务器返回异常状态码，准备尝试备用源",
+                            e.getMessage() + (partFile.isFile() ? " (保留已下载 " + partFile.length() + " 字节)" : ""),
+                            e,
+                            candidateUrl
+                        );
+                        break;
+                    } catch (IOException e) {
+                        String msg = e.getMessage() != null ? e.getMessage() : "IOException";
+                        boolean isShaError = msg.contains("SHA-256");
+                        if (isShaError || msg.contains("HTML")) {
+                            deletePartFiles(partFile, partMetaFile);
+                            attemptErrors.add(candidateUrl + ": " + msg);
+                            recordDiag(
+                                isShaError ? "APP_UPDATE_SHA256_MISMATCH" : "APP_UPDATE_DOWNLOAD_FAILED",
+                                NightcordDiagnostics.SEV_WARN,
+                                isShaError ? "APK 校验失败，切换备用源" : "下载内容异常，切换备用源",
+                                msg,
+                                e,
+                                candidateUrl
+                            );
+                            break;
+                        }
+                        long afterLen = partFile.isFile() ? partFile.length() : 0L;
+                        boolean canResumeRetry = attempt == 0 && afterLen > beforeLen && afterLen > 0L;
+                        if (canResumeRetry) {
+                            recordDiag(
+                                "APP_UPDATE_DOWNLOAD_RESUME",
+                                NightcordDiagnostics.SEV_INFO,
+                                "下载连接中断，尝试断点续传重试",
+                                "保留进度 " + afterLen + " 字节后继续请求: " + candidateUrl,
+                                e,
+                                candidateUrl
+                            );
+                            continue;
+                        }
+                        attemptErrors.add(candidateUrl + ": " + msg);
+                        recordDiag(
+                            "APP_UPDATE_DOWNLOAD_FAILED",
+                            NightcordDiagnostics.SEV_WARN,
+                            "下载 APK 中断，准备尝试备用源",
+                            msg + (afterLen > 0L ? " (已保留断点 " + afterLen + " 字节)" : ""),
+                            e,
+                            candidateUrl
+                        );
+                        break;
                     }
-                    return finalApk;
-                } catch (NoSuchAlgorithmException e) {
-                    //noinspection ResultOfMethodCallIgnored
-                    partFile.delete();
-                    throw new IOException("设备不支持 SHA-256 校验", e);
-                } catch (IOException e) {
-                    //noinspection ResultOfMethodCallIgnored
-                    partFile.delete();
-                    attemptErrors.add(candidateUrl + ": " + e.getMessage());
-                    recordDiag(
-                        hadShaMismatch && e.getMessage() != null && e.getMessage().contains("SHA-256")
-                            ? "APP_UPDATE_SHA256_MISMATCH"
-                            : "APP_UPDATE_DOWNLOAD_FAILED",
-                        NightcordDiagnostics.SEV_WARN,
-                        "下载或校验 APK 失败，准备尝试备用源",
-                        e.getMessage(),
-                        e,
-                        candidateUrl
-                    );
                 }
             }
 
@@ -958,57 +1175,173 @@ public class NightcordAppUpdater {
             long expectedSize,
             DownloadProgressListener listener
         ) throws IOException {
-            HttpURLConnection conn = openWithSafeRedirects(url, DOWNLOAD_CONNECT_TIMEOUT_MS, DOWNLOAD_READ_TIMEOUT_MS);
-            try {
-                int code = conn.getResponseCode();
-                if (code < 200 || code >= 300) {
-                    throw new IOException("下载服务器返回 HTTP " + code);
-                }
-                String ct = conn.getContentType();
-                if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
-                    throw new IOException("下载服务器返回 HTML 页面而非 APK 安装包");
-                }
-                long headerLen = conn.getContentLengthLong();
-                long totalBytes = headerLen > 0L ? headerLen : Math.max(0L, expectedSize);
-                if (totalBytes > MAX_APK_BYTES) {
-                    throw new IOException("APK 文件大小超出安全上限");
-                }
-                try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
-                     OutputStream out = new BufferedOutputStream(new FileOutputStream(partFile), 65536)) {
-                    byte[] buf = new byte[65536];
-                    long downloaded = 0L;
-                    int lastPercent = -1;
-                    int n;
-                    while ((n = in.read(buf)) != -1) {
-                        downloaded += n;
-                        if (downloaded > MAX_APK_BYTES) {
-                            throw new IOException("下载 APK 数据超出 256MB 安全上限");
+            long existingOffset = (partFile.isFile() && partFile.length() > 0L && partFile.length() < MAX_APK_BYTES)
+                ? partFile.length()
+                : 0L;
+            if (existingOffset > 0L && expectedSize > 0L && existingOffset > expectedSize) {
+                //noinspection ResultOfMethodCallIgnored
+                partFile.delete();
+                existingOffset = 0L;
+            }
+
+            for (int rangeAttempt = 0; rangeAttempt < 2; rangeAttempt++) {
+                HttpURLConnection conn = openWithSafeRedirects(
+                    url,
+                    DOWNLOAD_CONNECT_TIMEOUT_MS,
+                    DOWNLOAD_READ_TIMEOUT_MS,
+                    existingOffset
+                );
+                try {
+                    int code = conn.getResponseCode();
+                    if (code == 416 && existingOffset > 0L) {
+                        long rangeTotal = parseContentRangeTotal(conn.getHeaderField("Content-Range"));
+                        if ((rangeTotal > 0L && existingOffset == rangeTotal)
+                            || (expectedSize > 0L && existingOffset == expectedSize)) {
+                            if (listener != null) {
+                                listener.onProgress(existingOffset, existingOffset, 100);
+                            }
+                            return partFile;
                         }
-                        out.write(buf, 0, n);
-                        if (listener != null) {
-                            int pct = totalBytes > 0L
-                                ? (int) Math.min(99L, (downloaded * 100L) / totalBytes)
-                                : -1;
-                            if (pct != lastPercent || totalBytes <= 0L) {
-                                lastPercent = pct;
-                                listener.onProgress(downloaded, totalBytes, pct);
+                        //noinspection ResultOfMethodCallIgnored
+                        partFile.delete();
+                        existingOffset = 0L;
+                        continue;
+                    }
+                    if (code < 200 || code >= 300) {
+                        throw new HttpStatusException(code, "下载服务器返回 HTTP " + code);
+                    }
+                    String ct = conn.getContentType();
+                    if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                        throw new HtmlPayloadException("下载服务器返回 HTML 页面而非 APK 安装包");
+                    }
+
+                    boolean appendMode = false;
+                    long startOffset = 0L;
+                    long headerLen = conn.getContentLengthLong();
+                    long totalBytes;
+
+                    if (code == HttpURLConnection.HTTP_PARTIAL && existingOffset > 0L) {
+                        long[] range = parseContentRange(conn.getHeaderField("Content-Range"));
+                        if (range == null || range[0] != existingOffset) {
+                            // Server returned unexpected byte range; restart cleanly from 0
+                            //noinspection ResultOfMethodCallIgnored
+                            partFile.delete();
+                            existingOffset = 0L;
+                            continue;
+                        }
+                        appendMode = true;
+                        startOffset = existingOffset;
+                        totalBytes = range[1] > 0L
+                            ? range[1]
+                            : (headerLen > 0L ? startOffset + headerLen : Math.max(0L, expectedSize));
+                    } else {
+                        totalBytes = headerLen > 0L ? headerLen : Math.max(0L, expectedSize);
+                    }
+
+                    if (totalBytes > MAX_APK_BYTES) {
+                        throw new IOException("APK 文件大小超出安全上限");
+                    }
+
+                    try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
+                         OutputStream out = new BufferedOutputStream(new FileOutputStream(partFile, appendMode), 65536)) {
+                        byte[] buf = new byte[65536];
+                        long downloaded = startOffset;
+                        int lastPercent = totalBytes > 0L && startOffset > 0L
+                            ? (int) Math.min(99L, (startOffset * 100L) / totalBytes)
+                            : -1;
+                        if (listener != null && startOffset > 0L) {
+                            listener.onProgress(startOffset, totalBytes, lastPercent);
+                        }
+                        boolean checkedFirstChunk = appendMode;
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            if (!checkedFirstChunk) {
+                                checkedFirstChunk = true;
+                                int headLen = Math.min(n, 256);
+                                byte[] head = new byte[headLen];
+                                System.arraycopy(buf, 0, head, 0, headLen);
+                                if (looksLikeHtmlPayload(head)) {
+                                    throw new HtmlPayloadException("下载源返回网页 HTML 回退页面而非 APK 安装包");
+                                }
+                            }
+                            downloaded += n;
+                            if (downloaded > MAX_APK_BYTES) {
+                                throw new IOException("下载 APK 数据超出 256MB 安全上限");
+                            }
+                            out.write(buf, 0, n);
+                            if (listener != null) {
+                                int pct = totalBytes > 0L
+                                    ? (int) Math.min(99L, (downloaded * 100L) / totalBytes)
+                                    : -1;
+                                if (pct != lastPercent || totalBytes <= 0L) {
+                                    lastPercent = pct;
+                                    listener.onProgress(downloaded, totalBytes, pct);
+                                }
                             }
                         }
+                        out.flush();
                     }
-                    out.flush();
+                    if (listener != null) {
+                        long finalSize = partFile.length();
+                        listener.onProgress(finalSize, finalSize, 100);
+                    }
+                    return partFile;
+                } finally {
+                    conn.disconnect();
                 }
-                if (listener != null) {
-                    long finalSize = partFile.length();
-                    listener.onProgress(finalSize, finalSize, 100);
+            }
+            throw new IOException("APK 下载断点续传重试失败");
+        }
+
+        private static long[] parseContentRange(String header) {
+            if (header == null) {
+                return null;
+            }
+            Matcher m = Pattern.compile("^bytes\\s+(\\d+)-(\\d+)/(\\d+|\\*)$", Pattern.CASE_INSENSITIVE)
+                .matcher(header.trim());
+            if (!m.matches()) {
+                return null;
+            }
+            try {
+                long start = Long.parseLong(m.group(1));
+                long end = Long.parseLong(m.group(2));
+                if (end < start) {
+                    return null;
                 }
-                return partFile;
-            } finally {
-                conn.disconnect();
+                long total = "*".equals(m.group(3)) ? -1L : Long.parseLong(m.group(3));
+                return new long[] { start, total };
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+
+        private static long parseContentRangeTotal(String header) {
+            if (header == null) {
+                return -1L;
+            }
+            Matcher m = Pattern.compile("^bytes\\s+\\*/(\\d+)$", Pattern.CASE_INSENSITIVE)
+                .matcher(header.trim());
+            if (!m.matches()) {
+                return -1L;
+            }
+            try {
+                return Long.parseLong(m.group(1));
+            } catch (NumberFormatException e) {
+                return -1L;
             }
         }
 
         private HttpURLConnection openWithSafeRedirects(String startUrl, int connectMs, int readMs)
             throws IOException {
+            return openWithSafeRedirects(startUrl, connectMs, readMs, 0L);
+        }
+
+        private HttpURLConnection openWithSafeRedirects(
+            String startUrl,
+            int connectMs,
+            int readMs,
+            long rangeOffset
+        ) throws IOException {
             String current = startUrl;
             for (int hop = 0; hop <= MAX_REDIRECTS; hop++) {
                 if (!isTrustedAppUpdateUrl(current)) {
@@ -1022,6 +1355,9 @@ public class NightcordAppUpdater {
                 conn.setRequestProperty("User-Agent", userAgent);
                 conn.setRequestProperty("Cache-Control", "no-cache");
                 conn.setRequestProperty("Accept", "application/json, application/vnd.android.package-archive, */*");
+                if (rangeOffset > 0L) {
+                    conn.setRequestProperty("Range", "bytes=" + rangeOffset + "-");
+                }
                 int code = conn.getResponseCode();
                 if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
                     String location = conn.getHeaderField("Location");

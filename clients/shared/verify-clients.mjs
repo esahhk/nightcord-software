@@ -272,6 +272,10 @@ for (const [label, src] of [
   assert(!src.includes('nightcord-software'), `${label} must never reference nightcord-software`);
 }
 
+const EXPECTED_DOWNLOAD_SERVER_HOST = 'download.esahhk.xyz';
+const EXPECTED_GITHUB_RAW_RELEASE_BASE =
+  'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases';
+
 const androidAppUpdater = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordAppUpdater.java'),
   'utf8',
@@ -280,11 +284,15 @@ assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_UPDATE_URL), 'Android Ni
 assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'Android NightcordAppUpdater must support official /app/version.json');
 assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'Android NightcordAppUpdater must support official /app/releases/catalog.json');
 assert(androidAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Android NightcordAppUpdater must fall back to esahhk/nightcord-software/main/update.json');
+assert(androidAppUpdater.includes(EXPECTED_DOWNLOAD_SERVER_HOST), 'Android NightcordAppUpdater must prefer download.esahhk.xyz');
+assert(androidAppUpdater.includes(EXPECTED_GITHUB_RAW_RELEASE_BASE), 'Android NightcordAppUpdater must fall back to GitHub raw /app/releases');
 assert(!androidAppUpdater.includes('nightcord_fan'), 'Android NightcordAppUpdater must never reference nightcord_fan');
 assert(!androidAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Android NightcordAppUpdater must never reference web /version.json');
 assert(manifestXml.includes('REQUEST_INSTALL_PACKAGES'), 'AndroidManifest must declare REQUEST_INSTALL_PACKAGES for APK self-update');
 assert(mainActivity.includes('NightcordAppUpdater'), 'MainActivity must wire NightcordAppUpdater');
 assert(mainActivity.includes('OFFLINE_USING_CACHED'), 'MainActivity must handle OFFLINE_USING_CACHED cleanly');
+assert(mainActivity.includes('isCloudflareAnalyticsNoiseUrl'), 'MainActivity must silence Cloudflare Insights RUM 404 noise');
+assert(androidCache.includes('adaptCssForLegacyChromium'), 'Android cache manager must adapt Tailwind v4 @layer CSS for older WebView kernels');
 
 const rustAppUpdater = fs.readFileSync(
   path.join(ROOT, 'clients/desktop/src-tauri/src/app_updater.rs'),
@@ -294,6 +302,8 @@ assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_UPDATE_URL), 'Desktop app_u
 assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'Desktop app_updater.rs must support official /app/version.json');
 assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'Desktop app_updater.rs must support official /app/releases/catalog.json');
 assert(rustAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Desktop app_updater.rs must fall back to esahhk/nightcord-software/main/update.json');
+assert(rustAppUpdater.includes(EXPECTED_DOWNLOAD_SERVER_HOST), 'Desktop app_updater.rs must prefer download.esahhk.xyz');
+assert(rustAppUpdater.includes(EXPECTED_GITHUB_RAW_RELEASE_BASE), 'Desktop app_updater.rs must fall back to GitHub raw /app/releases');
 assert(!rustAppUpdater.includes('nightcord_fan'), 'Desktop app_updater.rs must never reference nightcord_fan');
 assert(!rustAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Desktop app_updater.rs must never reference web /version.json');
 assert(rustLib.includes('mod app_updater'), 'Desktop lib.rs must wire app_updater');
@@ -306,6 +316,8 @@ assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_UPDATE_URL), 'iOS NightcordA
 assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'iOS NightcordAppUpdater.swift must support official /app/version.json');
 assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'iOS NightcordAppUpdater.swift must support official /app/releases/catalog.json');
 assert(iosAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'iOS NightcordAppUpdater.swift must fall back to esahhk/nightcord-software/main/update.json');
+assert(iosAppUpdater.includes(EXPECTED_DOWNLOAD_SERVER_HOST), 'iOS NightcordAppUpdater.swift must include download.esahhk.xyz');
+assert(iosAppUpdater.includes(EXPECTED_GITHUB_RAW_RELEASE_BASE), 'iOS NightcordAppUpdater.swift must include GitHub raw /app/releases');
 assert(!iosAppUpdater.includes('nightcord_fan'), 'iOS NightcordAppUpdater.swift must never reference nightcord_fan');
 assert(!iosAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'iOS NightcordAppUpdater.swift must never reference web /version.json');
 assert(iosPbxproj.includes('NightcordAppUpdater.swift in Sources'), 'Xcode project must compile NightcordAppUpdater.swift');

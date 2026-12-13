@@ -63,6 +63,11 @@ test('normalizeSameOriginPath enforces strict nightcord origin and excludes /api
   assert.equal(normalizeSameOriginPath('/api/hit'), null);
   assert.equal(normalizeSameOriginPath('/api/count'), null);
   assert.equal(normalizeSameOriginPath('https://nightcord.esahhk.xyz/api/count'), null);
+  assert.equal(normalizeSameOriginPath('/app/version.json'), null);
+  assert.equal(normalizeSameOriginPath('/admin/panel'), null);
+  assert.equal(normalizeSameOriginPath('/cdn-cgi/rum'), null);
+  assert.equal(normalizeSameOriginPath('/Nightcord.apk'), null);
+  assert.equal(normalizeSameOriginPath('/Nightcord.tar.gz'), null);
   assert.equal(normalizeSameOriginPath('/assets/../../etc/passwd'), null);
   assert.equal(normalizeSameOriginPath('javascript:alert(1)'), null);
 });

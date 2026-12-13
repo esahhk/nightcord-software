@@ -67,6 +67,13 @@ public class NightcordWebCacheManagerTest {
             assertEquals(NightcordWebCacheManager.Status.OFFLINE_USING_BUILTIN, r1.status);
             assertEquals(NightcordWebCacheManager.SOURCE_APK_BUILTIN, r1.resourceSource);
             assertEquals("2.7.0", r1.remoteVersion);
+            assertEquals("2.7.0", offlineMgr.getActiveWebVersion());
+            assertEquals(
+                "2.7.0",
+                new JSONObject(diag.buildFullDiagnosticsReportJson(new JSONArray(), null))
+                    .getJSONObject("environment")
+                    .getString("webVersion")
+            );
 
             // 2. Online launch when remote version.json == builtin -> zero site downloads!
             transport.remoteVersion = "2.7.0";
@@ -149,6 +156,31 @@ public class NightcordWebCacheManagerTest {
         } finally {
             deleteDir(tmpDir);
         }
+    }
+
+    @Test
+    public void adaptsTailwindV4CssForAndroid9Chrome74AndExcludesNonWebPaths() {
+        String modernCss =
+            "@layer theme, base, components, utilities;\n"
+            + "@layer utilities { .box { min-height: 100dvh; position: fixed; inset: 0; color: #fff; } }\n";
+        assertTrue(NightcordWebCacheManager.needsLegacyCssAdapt(74));
+        assertFalse(NightcordWebCacheManager.needsLegacyCssAdapt(120));
+
+        String adapted74 = NightcordWebCacheManager.adaptCssForLegacyChromium(modernCss, 74);
+        assertFalse(adapted74.contains("@layer"));
+        assertTrue(adapted74.contains("100vh"));
+        assertFalse(adapted74.contains("100dvh"));
+        assertTrue(adapted74.contains("top:0;right:0;bottom:0;left:0"));
+        assertTrue(adapted74.contains(".box { min-height: 100vh;"));
+
+        assertEquals(modernCss, NightcordWebCacheManager.adaptCssForLegacyChromium(modernCss, 120));
+
+        assertTrue(NightcordWebCacheManager.isExcludedWebPath("/api/hit"));
+        assertTrue(NightcordWebCacheManager.isExcludedWebPath("/app/version.json"));
+        assertTrue(NightcordWebCacheManager.isExcludedWebPath("/cdn-cgi/rum"));
+        assertTrue(NightcordWebCacheManager.isExcludedWebPath("/Nightcord-v2.7.7.apk"));
+        assertTrue(NightcordWebCacheManager.isExcludedWebPath("/Nightcord-v2.7.7-linux-x64.tar.gz"));
+        assertFalse(NightcordWebCacheManager.isExcludedWebPath("/assets/index-BQTanIzo.css"));
     }
 
     private static final class InMemoryBuiltin implements NightcordWebCacheManager.BuiltinProvider {
