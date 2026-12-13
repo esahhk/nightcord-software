@@ -9,8 +9,6 @@ export const OFFICIAL_SITE_HOST = 'nightcord.esahhk.xyz';
 export const OFFICIAL_SITE_ORIGIN = 'https://nightcord.esahhk.xyz';
 export const DOWNLOAD_SITE_HOST = 'download.esahhk.xyz';
 export const DOWNLOAD_SITE_ORIGIN = 'https://download.esahhk.xyz';
-export const GITHUB_RAW_RELEASE_BASE =
-  'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases';
 export const OFFICIAL_APP_UPDATE_MANIFEST_URL = 'https://nightcord.esahhk.xyz/app/update.json';
 export const OFFICIAL_APP_VERSION_MANIFEST_URL = 'https://nightcord.esahhk.xyz/app/version.json';
 export const OFFICIAL_APP_CATALOG_URL = 'https://nightcord.esahhk.xyz/app/releases/catalog.json';
@@ -216,22 +214,6 @@ export function buildPrimaryDownloadServerUrl(version, fileName) {
   return `${DOWNLOAD_SITE_ORIGIN}/app/releases/${parts.encodedVer}/${parts.encodedFile}`;
 }
 
-export function buildOfficialReleaseUrl(version, fileName) {
-  const parts = normalizeReleaseParts(version, fileName);
-  if (!parts) {
-    return '';
-  }
-  return `${OFFICIAL_SITE_ORIGIN}/app/releases/${parts.encodedVer}/${parts.encodedFile}`;
-}
-
-export function buildGithubRawReleaseUrl(version, fileName) {
-  const parts = normalizeReleaseParts(version, fileName);
-  if (!parts) {
-    return '';
-  }
-  return `${GITHUB_RAW_RELEASE_BASE}/${parts.encodedVer}/${parts.encodedFile}`;
-}
-
 function extractManifestFromCatalog(parsed, platform) {
   if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.releases) || parsed.releases.length === 0) {
     return null;
@@ -256,7 +238,6 @@ function extractManifestFromCatalog(parsed, platform) {
     if (matchedAsset && typeof matchedAsset.path === 'string' && matchedAsset.path.startsWith('/app/releases/')) {
       entry.catalogDownloadPath = matchedAsset.path;
       entry.officialDownloadUrl = `${DOWNLOAD_SITE_ORIGIN}${matchedAsset.path}`;
-      entry.officialSiteMirrorUrl = `${OFFICIAL_SITE_ORIGIN}${matchedAsset.path}`;
     }
   }
   return cloned;
@@ -313,9 +294,6 @@ export function buildInstallerDownloadCandidates(entry) {
   }
   pushIfTrusted(entry.officialDownloadUrl);
   pushIfTrusted(buildPrimaryDownloadServerUrl(entry.latestVersion, fileName));
-  pushIfTrusted(entry.officialSiteMirrorUrl);
-  pushIfTrusted(buildOfficialReleaseUrl(entry.latestVersion, fileName));
-  pushIfTrusted(buildGithubRawReleaseUrl(entry.latestVersion, fileName));
   pushIfTrusted(entry.downloadUrl);
   return candidates;
 }
@@ -390,8 +368,6 @@ export function parseAppUpdateManifest(manifestJsonText, platform) {
     officialDownloadUrl:
       officialDownloadUrl ||
       (platform !== 'ios' ? buildPrimaryDownloadServerUrl(latestVersion, fileName) : ''),
-    officialSiteMirrorUrl:
-      typeof entry.officialSiteMirrorUrl === 'string' ? entry.officialSiteMirrorUrl.trim() : '',
     releaseUrl,
     appStoreUrl,
     sha256,
@@ -433,7 +409,7 @@ export function evaluateAppUpdate(currentVersion, entry) {
   if (!actionUrl && downloadUrls.length === 0) {
     throw new Error(`No trusted HTTPS update URL available for ${entry.platform}`);
   }
-  if ((entry.platform === 'android' || entry.platform === 'windows') && !isValidSha256Hex(entry.sha256)) {
+  if ((entry.platform === 'android' || entry.platform === 'windows' || entry.platform === 'linux') && !isValidSha256Hex(entry.sha256)) {
     throw new Error(`Missing or invalid SHA-256 digest for ${entry.platform} update v${entry.latestVersion}`);
   }
 
@@ -459,10 +435,8 @@ export function pickPlatformActionUrl(entry) {
       entry.appStoreUrl,
       buildPrimaryDownloadServerUrl(entry.latestVersion, fileName),
       entry.officialDownloadUrl,
-      buildOfficialReleaseUrl(entry.latestVersion, fileName),
-      buildGithubRawReleaseUrl(entry.latestVersion, fileName),
-      entry.releaseUrl,
       entry.downloadUrl,
+      entry.releaseUrl,
     ]) {
       if (isTrustedAppUpdateUrl(candidate, { allowAppleStore: true })) {
         return candidate;

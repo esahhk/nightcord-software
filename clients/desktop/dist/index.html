@@ -11,35 +11,32 @@
         padding: 0;
         width: 100%;
         height: 100%;
-        overflow: hidden;
-        background: #51476A;
-        color: #EFEBF5;
+        background: #51476a;
+        color: #efebf5;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Noto Sans JP", sans-serif;
+        overflow: hidden;
         user-select: none;
       }
       .shell {
-        width: 100%;
-        height: 100%;
         display: flex;
         flex-direction: column;
+        width: 100%;
+        height: 100%;
       }
       .topbar {
-        height: 28px;
+        height: 30px;
         flex-shrink: 0;
-        background: #3E365B;
-        border-bottom: 1px solid #29203B;
+        background: #3e365b;
+        border-bottom: 1px solid #29203b;
         display: flex;
         align-items: center;
         justify-content: flex-end;
         padding: 0 14px;
-      }
-      .dots {
-        display: flex;
         gap: 8px;
       }
       .dot {
-        width: 11px;
-        height: 11px;
+        width: 10px;
+        height: 10px;
         border-radius: 50%;
       }
       .stage {
@@ -47,237 +44,174 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 20px;
+        padding: 24px;
       }
       .card {
         width: 100%;
-        max-width: 360px;
-        background: #3E365B;
-        border: 1px solid #6B6483;
+        max-width: 390px;
+        background: #3e365b;
+        border: 1px solid #6b6483;
         border-radius: 12px;
-        padding: 26px 22px 24px;
+        padding: 28px 24px 24px;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
         text-align: center;
-        box-shadow: 0 14px 28px rgba(0, 0, 0, 0.35);
+        box-shadow: 0 16px 40px rgba(20, 14, 34, 0.42);
       }
-      .icon-wrap {
+      .icon {
         width: 56px;
         height: 56px;
-        margin: 0 auto 14px;
+        margin-bottom: 14px;
       }
-      h1 {
-        margin: 0 0 8px;
+      .title {
+        margin: 0;
         font-size: 16px;
         font-weight: 700;
-        color: #FFFFFF;
+        color: #ffffff;
+        line-height: 1.4;
       }
-      p {
-        margin: 0 0 16px;
+      .detail {
+        margin: 8px 0 0;
         font-size: 13px;
-        line-height: 1.55;
-        color: #DCD7E5;
+        color: #dcd7e5;
+        line-height: 1.5;
+        min-height: 20px;
       }
-      .progress-section {
-        margin-bottom: 14px;
+      .progress-wrap {
+        width: 100%;
+        margin-top: 16px;
       }
       .track {
         width: 100%;
-        height: 6px;
-        background: #29203B;
-        border: 1px solid #6B6483;
-        border-radius: 3px;
+        height: 8px;
+        background: #29203b;
+        border: 1px solid #6b6483;
+        border-radius: 4px;
         overflow: hidden;
         position: relative;
       }
       .fill {
         height: 100%;
         width: 0%;
-        background: #45DDFD;
-        border-radius: 3px;
-        transition: width 160ms ease;
+        background: #45ddfd;
+        border-radius: 4px;
+        transition: width 160ms ease-out;
       }
       .fill.indeterminate {
+        width: 32%;
         position: absolute;
         left: 0;
-        top: 0;
-        width: 34%;
-        animation: nc-indeterminate 1.2s ease-in-out infinite;
+        animation: nc-slide 1.2s ease-in-out infinite;
       }
-      @keyframes nc-indeterminate {
-        0% { transform: translateX(-110%); }
-        100% { transform: translateX(310%); }
+      @keyframes nc-slide {
+        0% { transform: translateX(-100%); }
+        100% { transform: translateX(340%); }
       }
       .meta-row {
         margin-top: 8px;
         display: flex;
-        align-items: center;
         justify-content: space-between;
-        gap: 8px;
         font-size: 11.5px;
-      }
-      .task-label {
-        color: #C5BED4;
-        overflow: hidden;
-        text-overflow: ellipsis;
-        white-space: nowrap;
-      }
-      .percent-label {
-        color: #FFFFFF;
-        font-weight: 700;
-        font-variant-numeric: tabular-nums;
-        flex-shrink: 0;
+        color: #a8a0b9;
       }
       .retry-btn {
         display: none;
-        margin: 0 auto 14px;
-        height: 40px;
-        padding: 0 22px;
+        margin-top: 18px;
+        padding: 8px 20px;
+        background: #51476a;
+        border: 1px solid #45ddfd;
         border-radius: 6px;
-        border: 1px solid #7D7694;
-        background: #51476A;
-        color: #FFFFFF;
-        font-size: 13.5px;
+        color: #ffffff;
+        font-size: 13px;
         font-weight: 600;
         cursor: pointer;
       }
       .retry-btn:hover {
-        background: #6B6483;
-        border-color: #45DDFD;
-      }
-      .url-label {
-        font-size: 11px;
-        color: #A8A0B9;
-        word-break: break-all;
+        background: #6b6483;
       }
     </style>
   </head>
   <body>
     <div class="shell">
-      <div class="topbar">
-        <span class="dots" aria-hidden="true">
-          <span class="dot" style="background: #45DDFD"></span>
-          <span class="dot" style="background: #FFDD57"></span>
-          <span class="dot" style="background: #FE55A8"></span>
-        </span>
+      <div class="topbar" aria-hidden="true">
+        <span class="dot" style="background: #45ddfd"></span>
+        <span class="dot" style="background: #ffdd57"></span>
+        <span class="dot" style="background: #fe55a8"></span>
       </div>
-      <div class="stage">
-        <section class="card" aria-live="polite">
-          <div class="icon-wrap">
-            <svg width="56" height="56" viewBox="0 0 100 100" aria-hidden="true">
-              <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
-              <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
-              <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
-              <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
-            </svg>
-          </div>
-          <h1 id="boot-title">正在检查更新</h1>
-          <p id="boot-detail">25時、ナイトコードで。正在核对最新网页版本…</p>
-          <div class="progress-section" id="progress-section">
+      <main class="stage">
+        <section class="card">
+          <svg class="icon" viewBox="0 0 100 100" aria-hidden="true">
+            <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
+            <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
+            <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
+            <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
+          </svg>
+          <h1 id="nc-title" class="title">正在准备启动 Nightcord…</h1>
+          <p id="nc-detail" class="detail">正在检查本地网页缓存与远端版本</p>
+          <div class="progress-wrap">
             <div class="track">
-              <div class="fill indeterminate" id="progress-fill"></div>
+              <div id="nc-fill" class="fill indeterminate"></div>
             </div>
             <div class="meta-row">
-              <span class="task-label" id="task-label">正在请求版本清单</span>
-              <span class="percent-label" id="percent-label">—</span>
+              <span id="nc-count"></span>
+              <span id="nc-version"></span>
             </div>
           </div>
-          <button type="button" class="retry-btn" id="retry-btn" onclick="retryBoot()">重新连接</button>
-          <div class="url-label" id="url-label">https://nightcord.esahhk.xyz/</div>
+          <button id="nc-retry" type="button" class="retry-btn">重试检查</button>
         </section>
-      </div>
+      </main>
     </div>
     <script>
       (function () {
-        var langRaw = (navigator.language || 'en').toLowerCase();
-        var lang = langRaw.indexOf('zh') === 0 ? 'zh' : (langRaw.indexOf('ja') === 0 ? 'ja' : 'en');
-        var COPY = {
-          zh: {
-            checking: ['正在检查更新', '25時、ナイトコードで。正在核对最新网页版本…', '正在请求版本清单'],
-            downloading: ['正在下载更新', '正在获取 Nightcord 完整网页资源并建立本地离线缓存…', '下载资源'],
-            verifying: ['正在验证网页资源', '正在校验资源完整性（SHA-256），完成后自动切换…', '校验文件'],
-            updated: ['更新完成', '已完成最新版缓存校验，正在进入 Nightcord…', '准备就绪'],
-            using_local: ['正在使用本地版本', '当前本地离线版本已是最新，正在打开 Nightcord…', '本地已同步'],
-            offline_cached: ['当前离线，正在使用本地版本', '将直接加载上次完整校验通过的本地网页版本。', '离线本地就绪'],
-            update_failed: ['更新失败，继续使用可用版本', '新版本未完整获取，已自动保留上次完整校验的可用版本。', '已安全回退'],
-            first_boot_offline: ['无法连接到 Nightcord', '首次启动需要联网获取完整网页版本并建立离线缓存。', ''],
-            retry: '重新连接'
-          },
-          ja: {
-            checking: ['アップデートを確認中', '最新の Nightcord Web バージョンを確認しています…', 'バージョン確認中'],
-            downloading: ['アップデートをダウンロード中', '完全な Web リソースを取得してローカルに保存しています…', 'リソース取得'],
-            verifying: ['リソースを検証中', 'SHA-256 整合性を検証しています…', 'SHA-256 検証'],
-            updated: ['アップデート完了', '検証済みの最新バージョンを開いています…', '完了'],
-            using_local: ['ローカル版を使用中', '保存済みバージョンが最新です。Nightcord を開いています…', '同期済み'],
-            offline_cached: ['オフライン・保存済みバージョンを使用', '前回の検証済みバージョンをローカルから読み込みます。', 'キャッシュ使用中'],
-            update_failed: ['更新失敗・利用可能なバージョンで続行', '新バージョンの取得に失敗したため、検証済みのローカル版を使用します。', 'フォールバック完了'],
-            first_boot_offline: ['Nightcord に接続できません', '初回起動時はオフラインキャッシュ構築のためインターネット接続が必要です。', ''],
-            retry: '再試行'
-          },
-          en: {
-            checking: ['Checking for updates', 'Checking Nightcord for a newer web bundle…', 'Checking manifest'],
-            downloading: ['Downloading update', 'Saving complete web assets for offline availability…', 'Downloading assets'],
-            verifying: ['Verifying web assets', 'Checking bundle integrity before switching versions…', 'Verifying SHA-256'],
-            updated: ['Update complete', 'Opening the verified Nightcord bundle…', 'Ready'],
-            using_local: ['Using local version', 'Local verified bundle is already up to date…', 'Up to date'],
-            offline_cached: ['Offline — using local version', 'Loading your last complete verified Nightcord bundle.', 'Cached bundle ready'],
-            update_failed: ['Update failed — using safe fallback', 'Incomplete update discarded; using verified local bundle.', 'Restored fallback'],
-            first_boot_offline: ['Unable to reach Nightcord', 'First launch requires an internet connection to cache the verified web bundle.', ''],
-            retry: 'Retry'
-          }
+        var titleEl = document.getElementById('nc-title');
+        var detailEl = document.getElementById('nc-detail');
+        var fillEl = document.getElementById('nc-fill');
+        var countEl = document.getElementById('nc-count');
+        var versionEl = document.getElementById('nc-version');
+        var retryEl = document.getElementById('nc-retry');
+
+        var STATUS_TEXT = {
+          checking: ['正在检查更新', '正在核对官网 /version.json 版本信息…'],
+          using_local: ['本地已是最新', '版本一致，直接加载本地 SHA-256 验证缓存…'],
+          downloading: ['正在下载网页资源', '检测到新版本，正在同步最新网页资源…'],
+          verifying: ['正在校验资源完整性', '正在验证文件 SHA-256 校验值…'],
+          updated: ['网页资源更新完成', '新版本已就绪，正在进入 Nightcord…'],
+          offline_cached: ['离线模式启动', '网络不可用，使用本地已验证缓存启动…'],
+          update_failed: ['更新失败，回退本地缓存', '保留上一份已验证可用版本启动…'],
+          first_boot_offline: ['首次启动需要联网', '未能获取到官网网页资源，请检查网络连接后重试。']
         };
+
+        retryEl.addEventListener('click', function () {
+          retryEl.style.display = 'none';
+          window.__ncSetBootStatus('checking', { completed: 0, total: 0, percent: -1 });
+          window.location.replace('?nc_retry=' + Date.now());
+        });
 
         window.__ncSetBootStatus = function (status, progress) {
-          var dict = COPY[lang] || COPY.en;
-          var key = dict[status] ? status : 'checking';
-          var entry = dict[key];
+          var copy = STATUS_TEXT[status] || STATUS_TEXT.checking;
+          titleEl.textContent = copy[0];
+          detailEl.textContent = copy[1];
+
           var p = progress || {};
-          var titleEl = document.getElementById('boot-title');
-          var detailEl = document.getElementById('boot-detail');
-          var progressSection = document.getElementById('progress-section');
-          var retryBtn = document.getElementById('retry-btn');
-          var fillEl = document.getElementById('progress-fill');
-          var taskEl = document.getElementById('task-label');
-          var percentEl = document.getElementById('percent-label');
-          var urlEl = document.getElementById('url-label');
-
-          if (titleEl) titleEl.textContent = entry[0];
-          if (detailEl) detailEl.textContent = entry[1];
-          if (retryBtn) retryBtn.textContent = dict.retry;
-          if (urlEl && p.remoteVersion) {
-            urlEl.textContent = 'https://nightcord.esahhk.xyz/ · Web v' + p.remoteVersion;
-          }
-
-          var isOfflineBlock = key === 'first_boot_offline';
-          if (progressSection) progressSection.style.display = isOfflineBlock ? 'none' : 'block';
-          if (retryBtn) retryBtn.style.display = isOfflineBlock ? 'inline-block' : 'none';
-          if (isOfflineBlock) return;
-
-          var completed = typeof p.completed === 'number' ? p.completed : 0;
-          var total = typeof p.total === 'number' ? p.total : 0;
-          if (taskEl) {
-            taskEl.textContent = total > 0 ? entry[2] + ' (' + completed + '/' + total + ')' : entry[2];
-          }
           var pct = typeof p.percent === 'number' ? p.percent : -1;
-          if (pct < 0) {
-            if (percentEl) percentEl.textContent = '—';
-            if (fillEl) {
-              fillEl.classList.add('indeterminate');
-              fillEl.style.width = '';
-            }
+          if (pct >= 0 && pct <= 100) {
+            fillEl.classList.remove('indeterminate');
+            fillEl.style.width = pct + '%';
           } else {
-            var clamped = Math.max(0, Math.min(100, Math.round(pct)));
-            if (percentEl) percentEl.textContent = clamped + '%';
-            if (fillEl) {
-              fillEl.classList.remove('indeterminate');
-              fillEl.style.width = clamped + '%';
-            }
+            fillEl.style.width = '';
+            fillEl.classList.add('indeterminate');
           }
-        };
 
-        window.retryBoot = function () {
-          window.location.href = '?nc_retry=' + Date.now();
-        };
+          if (typeof p.total === 'number' && p.total > 0) {
+            countEl.textContent = (p.completed || 0) + ' / ' + p.total + (pct >= 0 ? ' (' + pct + '%)' : '');
+          } else {
+            countEl.textContent = pct >= 0 ? pct + '%' : '';
+          }
 
-        window.__ncSetBootStatus('checking', { completed: 0, total: 0, percent: -1 });
+          versionEl.textContent = p.remoteVersion ? 'Web v' + p.remoteVersion : '';
+          retryEl.style.display = status === 'first_boot_offline' ? 'inline-block' : 'none';
+        };
       })();
     </script>
   </body>

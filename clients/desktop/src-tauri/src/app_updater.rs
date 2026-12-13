@@ -11,8 +11,6 @@ pub const OFFICIAL_SITE_HOST: &str = "nightcord.esahhk.xyz";
 pub const OFFICIAL_SITE_ORIGIN: &str = "https://nightcord.esahhk.xyz";
 pub const DOWNLOAD_SITE_HOST: &str = "download.esahhk.xyz";
 pub const DOWNLOAD_SITE_ORIGIN: &str = "https://download.esahhk.xyz";
-pub const GITHUB_RAW_RELEASE_BASE: &str =
-    "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases";
 pub const OFFICIAL_APP_UPDATE_MANIFEST_URL: &str =
     "https://nightcord.esahhk.xyz/app/update.json";
 pub const OFFICIAL_APP_VERSION_MANIFEST_URL: &str =
@@ -298,14 +296,6 @@ pub fn build_primary_download_server_url(version: &str, file_name: &str) -> Stri
     build_encoded_release_url(&format!("{DOWNLOAD_SITE_ORIGIN}/app/releases"), version, file_name)
 }
 
-pub fn build_official_release_url(version: &str, file_name: &str) -> String {
-    build_encoded_release_url(&format!("{OFFICIAL_SITE_ORIGIN}/app/releases"), version, file_name)
-}
-
-pub fn build_github_raw_release_url(version: &str, file_name: &str) -> String {
-    build_encoded_release_url(GITHUB_RAW_RELEASE_BASE, version, file_name)
-}
-
 pub fn is_installer_artifact_for_platform(platform: &str, raw: &str) -> bool {
     let clean = raw
         .trim()
@@ -389,15 +379,6 @@ pub fn build_installer_download_candidates(
     }
     if platform != "ios" {
         push_unique(&build_primary_download_server_url(latest_version, file_name));
-    }
-    if let Some(rel_path) = official_catalog_rel_path {
-        if rel_path.starts_with("/app/releases/") {
-            push_unique(&format!("{OFFICIAL_SITE_ORIGIN}{rel_path}"));
-        }
-    }
-    if platform != "ios" {
-        push_unique(&build_official_release_url(latest_version, file_name));
-        push_unique(&build_github_raw_release_url(latest_version, file_name));
     }
     push_unique(github_download_url);
     out
@@ -571,9 +552,9 @@ pub fn parse_and_evaluate_manifest_with_source(
             entry.download_url
         ));
     }
-    if platform == "windows" && !is_valid_sha256_hex(&entry.sha256) {
+    if (platform == "windows" || platform == "linux") && !is_valid_sha256_hex(&entry.sha256) {
         return Err(format!(
-            "Missing or invalid SHA-256 checksum for Windows update v{}",
+            "Missing or invalid SHA-256 checksum for {platform} update v{}",
             entry.latest_version
         ));
     }
@@ -1164,7 +1145,12 @@ where
     }
 
     fs::create_dir_all(dest_dir).map_err(|e| format!("无法创建临时更新目录: {e}"))?;
-    let safe_name = sanitize_installer_filename(&update.file_name, "Nightcord-update.exe");
+    let default_fallback = if update.platform == "linux" {
+        "Nightcord-update.tar.gz"
+    } else {
+        "Nightcord-update.exe"
+    };
+    let safe_name = sanitize_installer_filename(&update.file_name, default_fallback);
     let final_path = dest_dir.join(&safe_name);
     if final_path.is_file() && verify_file_sha256(&final_path, &update.sha256).is_ok() {
         on_progress("launching", 100, "检测到已校验的安装包，正在启动安装程序…");
@@ -1204,10 +1190,8 @@ where
         }
         let source_label = if candidate_url.contains(DOWNLOAD_SITE_HOST) {
             "主下载源(download.esahhk.xyz)"
-        } else if candidate_url.contains(OFFICIAL_SITE_HOST) {
-            "官网备用源"
         } else {
-            "GitHub 备用源"
+            "GitHub Releases 备用源"
         };
         if idx == 0 {
             on_progress(
@@ -1361,8 +1345,6 @@ mod tests {
             opt_res.download_urls,
             vec![
                 "https://download.esahhk.xyz/app/releases/2.8.0/Nightcord-v2.8.0-windows-x64-setup.exe".to_string(),
-                "https://nightcord.esahhk.xyz/app/releases/2.8.0/Nightcord-v2.8.0-windows-x64-setup.exe".to_string(),
-                "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.0/Nightcord-v2.8.0-windows-x64-setup.exe".to_string(),
                 url.to_string(),
             ]
         );
@@ -1431,15 +1413,67 @@ mod tests {
         assert_eq!(res.latest_version, "2.8.1");
         assert_eq!(res.source_url, OFFICIAL_APP_CATALOG_URL);
         assert_eq!(
-            res.download_urls[0],
-            "https://download.esahhk.xyz/app/releases/2.8.1/custom-mirror-setup.exe"
+            res.download_urls,
+            vec![
+                "https://download.esahhk.xyz/app/releases/2.8.1/custom-mirror-setup.exe".to_string(),
+                "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe".to_string(),
+            ]
         );
-        assert!(res.download_urls.iter().any(|u| u
-            == "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe"));
+    }
+
+    #[test]
+    fn linux_requires_sha256_and_prioritizes_download_esahhk_then_github_releases() {
+        let sha = "e".repeat(64);
+        let linux_url = "https://github.com/esahhk/nightcord-software/releases/download/v2.8.0/Nightcord-v2.8.0-linux-x64.tar.gz";
+        let valid = serde_json::json!({
+            "schemaVersion": 1,
+            "platforms": {
+                "linux": {
+                    "latestVersion": "2.8.0",
+                    "minimumVersion": "2.7.0",
+                    "forceUpdate": false,
+                    "changelog": "Linux release",
+                    "releaseUrl": "https://github.com/esahhk/nightcord-software/releases/tag/v2.8.0",
+                    "downloadUrl": linux_url,
+                    "sha256": sha,
+                    "size": 4096,
+                    "fileName": "Nightcord-v2.8.0-linux-x64.tar.gz"
+                }
+            }
+        })
+        .to_string()
+        .into_bytes();
+
+        let parsed = parse_and_evaluate_manifest(&valid, "linux", "2.7.0")
+            .unwrap()
+            .unwrap();
         assert_eq!(
-            res.download_urls.last().unwrap(),
-            "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe"
+            parsed.download_urls,
+            vec![
+                "https://download.esahhk.xyz/app/releases/2.8.0/Nightcord-v2.8.0-linux-x64.tar.gz".to_string(),
+                linux_url.to_string(),
+            ]
         );
+        assert_eq!(parsed.download_url, parsed.download_urls[0]);
+
+        let missing_sha = serde_json::json!({
+            "schemaVersion": 1,
+            "platforms": {
+                "linux": {
+                    "latestVersion": "2.8.0",
+                    "minimumVersion": "2.7.0",
+                    "forceUpdate": false,
+                    "releaseUrl": "https://github.com/esahhk/nightcord-software/releases/tag/v2.8.0",
+                    "downloadUrl": linux_url,
+                    "sha256": "",
+                    "size": 4096,
+                    "fileName": "Nightcord-v2.8.0-linux-x64.tar.gz"
+                }
+            }
+        })
+        .to_string()
+        .into_bytes();
+        assert!(parse_and_evaluate_manifest(&missing_sha, "linux", "2.7.0").is_err());
     }
 
     #[test]
@@ -1452,7 +1486,6 @@ mod tests {
         .is_err());
 
         assert!(is_trusted_update_url("https://download.esahhk.xyz/app/releases/2.7.7/Nightcord.exe"));
-        assert!(is_trusted_update_url("https://nightcord.esahhk.xyz/app/releases/2.7.6/Nightcord.exe"));
         assert!(!is_trusted_update_url("http://nightcord.esahhk.xyz/app/update.json"));
         assert!(!is_installer_artifact_for_platform("windows", "Nightcord-v2.7.7-android-release.apk"));
         assert!(is_installer_artifact_for_platform("linux", "Nightcord-v2.7.7-linux-x64.tar.gz"));

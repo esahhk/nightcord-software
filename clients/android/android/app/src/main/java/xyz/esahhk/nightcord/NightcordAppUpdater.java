@@ -36,8 +36,6 @@ public class NightcordAppUpdater {
     public static final String OFFICIAL_SITE_ORIGIN = "https://nightcord.esahhk.xyz";
     public static final String DOWNLOAD_SITE_HOST = "download.esahhk.xyz";
     public static final String DOWNLOAD_SITE_ORIGIN = "https://download.esahhk.xyz";
-    public static final String GITHUB_RAW_RELEASE_BASE =
-        "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases";
     public static final String OFFICIAL_APP_UPDATE_MANIFEST_URL =
         "https://nightcord.esahhk.xyz/app/update.json";
     public static final String OFFICIAL_APP_VERSION_MANIFEST_URL =
@@ -443,14 +441,6 @@ public class NightcordAppUpdater {
         return buildEncodedReleaseUrl(DOWNLOAD_SITE_ORIGIN + "/app/releases", version, fileName);
     }
 
-    public static String buildOfficialReleaseUrl(String version, String fileName) {
-        return buildEncodedReleaseUrl(OFFICIAL_SITE_ORIGIN + "/app/releases", version, fileName);
-    }
-
-    public static String buildGithubRawReleaseUrl(String version, String fileName) {
-        return buildEncodedReleaseUrl(GITHUB_RAW_RELEASE_BASE, version, fileName);
-    }
-
     public static boolean isAndroidApkArtifact(String raw) {
         if (raw == null || raw.trim().isEmpty()) {
             return true;
@@ -678,11 +668,6 @@ public class NightcordAppUpdater {
         }
         addTrustedCandidate(downloadCandidates, explicitOfficial);
         addTrustedCandidate(downloadCandidates, buildPrimaryDownloadServerUrl(latestRaw, fileName));
-        if (!catalogRelPath.isEmpty()) {
-            addTrustedCandidate(downloadCandidates, OFFICIAL_SITE_ORIGIN + catalogRelPath);
-        }
-        addTrustedCandidate(downloadCandidates, buildOfficialReleaseUrl(latestRaw, fileName));
-        addTrustedCandidate(downloadCandidates, buildGithubRawReleaseUrl(latestRaw, fileName));
         addTrustedCandidate(downloadCandidates, githubDownloadUrl);
 
         if (!githubDownloadUrl.isEmpty() && !isTrustedAppUpdateUrl(githubDownloadUrl)) {
@@ -925,13 +910,15 @@ public class NightcordAppUpdater {
                         deletePartFiles(partFile, partMetaFile);
                         throw new IOException("设备不支持 SHA-256 校验", e);
                     } catch (HtmlPayloadException e) {
-                        deletePartFiles(partFile, partMetaFile);
+                        if (partFile.isFile() && (partFile.length() == 0L || looksLikeHtmlPayload(readFileHeader(partFile, 256)))) {
+                            deletePartFiles(partFile, partMetaFile);
+                        }
                         attemptErrors.add(candidateUrl + ": " + e.getMessage());
                         recordDiag(
                             "APP_UPDATE_DOWNLOAD_FAILED",
                             NightcordDiagnostics.SEV_WARN,
                             "下载源返回 HTML 页面，切换备用源",
-                            e.getMessage(),
+                            e.getMessage() + (partFile.isFile() ? " (保留断点 " + partFile.length() + " 字节)" : ""),
                             e,
                             candidateUrl
                         );
@@ -952,13 +939,15 @@ public class NightcordAppUpdater {
                         String msg = e.getMessage() != null ? e.getMessage() : "IOException";
                         boolean isShaError = msg.contains("SHA-256");
                         if (isShaError || msg.contains("HTML")) {
-                            deletePartFiles(partFile, partMetaFile);
+                            if (isShaError || (partFile.isFile() && (partFile.length() == 0L || looksLikeHtmlPayload(readFileHeader(partFile, 256))))) {
+                                deletePartFiles(partFile, partMetaFile);
+                            }
                             attemptErrors.add(candidateUrl + ": " + msg);
                             recordDiag(
                                 isShaError ? "APP_UPDATE_SHA256_MISMATCH" : "APP_UPDATE_DOWNLOAD_FAILED",
                                 NightcordDiagnostics.SEV_WARN,
                                 isShaError ? "APK 校验失败，切换备用源" : "下载内容异常，切换备用源",
-                                msg,
+                                msg + (!isShaError && partFile.isFile() ? " (保留断点 " + partFile.length() + " 字节)" : ""),
                                 e,
                                 candidateUrl
                             );
@@ -1242,44 +1231,63 @@ public class NightcordAppUpdater {
                         throw new IOException("APK 文件大小超出安全上限");
                     }
 
-                    try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536);
-                         OutputStream out = new BufferedOutputStream(new FileOutputStream(partFile, appendMode), 65536)) {
+                    try (InputStream in = new BufferedInputStream(conn.getInputStream(), 65536)) {
                         byte[] buf = new byte[65536];
-                        long downloaded = startOffset;
-                        int lastPercent = totalBytes > 0L && startOffset > 0L
-                            ? (int) Math.min(99L, (startOffset * 100L) / totalBytes)
-                            : -1;
-                        if (listener != null && startOffset > 0L) {
-                            listener.onProgress(startOffset, totalBytes, lastPercent);
-                        }
-                        boolean checkedFirstChunk = appendMode;
-                        int n;
-                        while ((n = in.read(buf)) != -1) {
-                            if (!checkedFirstChunk) {
-                                checkedFirstChunk = true;
-                                int headLen = Math.min(n, 256);
+                        int firstRead = -1;
+                        if (!appendMode) {
+                            firstRead = in.read(buf);
+                            if (firstRead > 0) {
+                                int headLen = Math.min(firstRead, 256);
                                 byte[] head = new byte[headLen];
                                 System.arraycopy(buf, 0, head, 0, headLen);
                                 if (looksLikeHtmlPayload(head)) {
                                     throw new HtmlPayloadException("下载源返回网页 HTML 回退页面而非 APK 安装包");
                                 }
                             }
-                            downloaded += n;
-                            if (downloaded > MAX_APK_BYTES) {
-                                throw new IOException("下载 APK 数据超出 256MB 安全上限");
+                        }
+                        try (OutputStream out = new BufferedOutputStream(new FileOutputStream(partFile, appendMode), 65536)) {
+                            long downloaded = startOffset;
+                            int lastPercent = totalBytes > 0L && startOffset > 0L
+                                ? (int) Math.min(99L, (startOffset * 100L) / totalBytes)
+                                : -1;
+                            if (listener != null && startOffset > 0L) {
+                                listener.onProgress(startOffset, totalBytes, lastPercent);
                             }
-                            out.write(buf, 0, n);
-                            if (listener != null) {
-                                int pct = totalBytes > 0L
-                                    ? (int) Math.min(99L, (downloaded * 100L) / totalBytes)
-                                    : -1;
-                                if (pct != lastPercent || totalBytes <= 0L) {
-                                    lastPercent = pct;
-                                    listener.onProgress(downloaded, totalBytes, pct);
+                            if (firstRead > 0) {
+                                downloaded += firstRead;
+                                if (downloaded > MAX_APK_BYTES) {
+                                    throw new IOException("下载 APK 数据超出 256MB 安全上限");
+                                }
+                                out.write(buf, 0, firstRead);
+                                if (listener != null) {
+                                    int pct = totalBytes > 0L
+                                        ? (int) Math.min(99L, (downloaded * 100L) / totalBytes)
+                                        : -1;
+                                    if (pct != lastPercent || totalBytes <= 0L) {
+                                        lastPercent = pct;
+                                        listener.onProgress(downloaded, totalBytes, pct);
+                                    }
                                 }
                             }
+                            int n;
+                            while ((n = in.read(buf)) != -1) {
+                                downloaded += n;
+                                if (downloaded > MAX_APK_BYTES) {
+                                    throw new IOException("下载 APK 数据超出 256MB 安全上限");
+                                }
+                                out.write(buf, 0, n);
+                                if (listener != null) {
+                                    int pct = totalBytes > 0L
+                                        ? (int) Math.min(99L, (downloaded * 100L) / totalBytes)
+                                        : -1;
+                                    if (pct != lastPercent || totalBytes <= 0L) {
+                                        lastPercent = pct;
+                                        listener.onProgress(downloaded, totalBytes, pct);
+                                    }
+                                }
+                            }
+                            out.flush();
                         }
-                        out.flush();
                     }
                     if (listener != null) {
                         long finalSize = partFile.length();

@@ -513,29 +513,25 @@ fn present_app_update_window(
             let diag_bg = diag_for_nav.clone();
 
             std::thread::spawn(move || {
-                if upd_info.platform != "windows" {
-                    let target = if app_updater::is_trusted_update_url(&upd_info.release_url) {
-                        upd_info.release_url.clone()
-                    } else if !upd_info.download_urls.is_empty() {
-                        upd_info.download_urls[0].clone()
-                    } else {
-                        upd_info.download_url.clone()
-                    };
-                    let _ = open::that_detached(&target);
-                    dl_flag.store(false, Ordering::SeqCst);
-                    if !upd_info.mandatory {
-                        if let Some(upd_win) = app_bg.get_webview_window("updater") {
-                            let _ = upd_win.close();
-                        }
-                    }
-                    return;
-                }
-
-                let dest_dir = app_bg
-                    .path()
-                    .app_local_data_dir()
-                    .unwrap_or_else(|_| std::env::temp_dir())
-                    .join("app-updates");
+                let is_windows = upd_info.platform == "windows";
+                let dest_dir = if is_windows {
+                    app_bg
+                        .path()
+                        .app_local_data_dir()
+                        .unwrap_or_else(|_| std::env::temp_dir())
+                        .join("app-updates")
+                } else {
+                    app_bg
+                        .path()
+                        .download_dir()
+                        .or_else(|_| {
+                            app_bg
+                                .path()
+                                .app_local_data_dir()
+                                .map(|d| d.join("app-updates"))
+                        })
+                        .unwrap_or_else(|_| std::env::temp_dir())
+                };
                 let res = app_updater::download_and_verify_installer(
                     &upd_info,
                     &dest_dir,
@@ -562,6 +558,22 @@ fn present_app_update_window(
                             );
                             if let Some(upd_win) = app_bg.get_webview_window("updater") {
                                 push_updater_progress(&upd_win, "error", 0, &msg);
+                            }
+                            dl_flag.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                        if !is_windows {
+                            launched_flag.store(true, Ordering::SeqCst);
+                            let open_target = installer_path
+                                .parent()
+                                .unwrap_or(installer_path.as_path());
+                            let _ = open::that_detached(open_target);
+                            let msg = format!(
+                                "已完成 SHA-256 校验，安装包已保存至：{}",
+                                installer_path.display()
+                            );
+                            if let Some(upd_win) = app_bg.get_webview_window("updater") {
+                                push_updater_progress(&upd_win, "launching", 100, &msg);
                             }
                             dl_flag.store(false, Ordering::SeqCst);
                             return;

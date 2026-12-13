@@ -418,11 +418,14 @@ final class NightcordWebCacheManager {
         if cleanPath == "/" {
             cleanPath = "/index.html"
         }
+        if Self.isExcludedWebPath(cleanPath) {
+            return nil
+        }
 
         var keyToServe: String?
         if bundle.files[cleanPath] != nil {
             keyToServe = cleanPath
-        } else if !cleanPath.hasPrefix("/api/"), cleanPath != "/api" {
+        } else {
             let lastSegment = URL(fileURLWithPath: cleanPath).lastPathComponent
             if !lastSegment.contains("."), bundle.files["/index.html"] != nil {
                 keyToServe = "/index.html"
@@ -855,10 +858,30 @@ final class NightcordWebCacheManager {
             return nil
         }
         let path = resolved.path.isEmpty ? "/" : resolved.path
-        if path == "/api" || path.hasPrefix("/api/") || path.contains("..") || path.contains("\\") {
+        if Self.isExcludedWebPath(path) || path.contains("..") || path.contains("\\") {
             return nil
         }
         return path
+    }
+
+    static func isExcludedWebPath(_ rawPath: String) -> Bool {
+        let pathOnly = rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        let lower = pathOnly.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if lower.isEmpty {
+            return true
+        }
+        if lower == "/api" || lower.hasPrefix("/api/")
+            || lower == "/app" || lower.hasPrefix("/app/")
+            || lower == "/admin" || lower.hasPrefix("/admin/")
+            || lower == "/cdn-cgi" || lower.hasPrefix("/cdn-cgi/") {
+            return true
+        }
+        let nonWebExts = [
+            ".map", ".apk", ".aab", ".exe", ".msi", ".ipa", ".tar.gz", ".tgz",
+            ".zip", ".dmg", ".deb", ".rpm", ".appimage", ".7z", ".pkg",
+            ".tar", ".gz", ".bz2", ".xz", ".sig", ".asc"
+        ]
+        return nonWebExts.contains { lower.hasSuffix($0) }
     }
 
     private func isStaticAssetExtension(_ path: String) -> Bool {

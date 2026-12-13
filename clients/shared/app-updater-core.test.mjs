@@ -7,12 +7,9 @@ import test from 'node:test';
 import {
   APP_UPDATE_MANIFEST_URL,
   DOWNLOAD_SITE_ORIGIN,
-  GITHUB_RAW_RELEASE_BASE,
   OFFICIAL_APP_CATALOG_URL,
   OFFICIAL_APP_UPDATE_MANIFEST_URL,
   OFFICIAL_APP_VERSION_MANIFEST_URL,
-  OFFICIAL_SITE_ORIGIN,
-  buildGithubRawReleaseUrl,
   buildPrimaryDownloadServerUrl,
   checkAppUpdateOnLaunch,
   compareSemver,
@@ -304,12 +301,23 @@ test('Root update.json is well-formed and strictly points to esahhk/nightcord-so
     const entry = parseAppUpdateManifest(rootRaw, p);
     assert.ok(parseSemver(entry.latestVersion), `Invalid semver for ${p}: ${entry.latestVersion}`);
     assert.ok(entry.downloadUrl.startsWith('https://github.com/esahhk/nightcord-software/'));
-    if (p !== 'ios') {
-      assert.ok(entry.downloadUrls[0].startsWith(`${DOWNLOAD_SITE_ORIGIN}/app/releases/`));
-      assert.ok(entry.downloadUrls.some((u) => u.startsWith(`${OFFICIAL_SITE_ORIGIN}/app/releases/`)));
-      assert.ok(entry.downloadUrls.some((u) => u.startsWith(`${GITHUB_RAW_RELEASE_BASE}/`)));
-      assert.ok(entry.downloadUrls.includes(entry.downloadUrl));
+    if (p === 'ios') {
+      const action = evaluateAppUpdate('2.7.0', entry).actionUrl;
+      assert.ok(action.startsWith(`${DOWNLOAD_SITE_ORIGIN}/app/releases/`));
+    } else {
+      assert.deepEqual(entry.downloadUrls, [
+        `${DOWNLOAD_SITE_ORIGIN}/app/releases/${entry.latestVersion}/${entry.fileName}`,
+        entry.downloadUrl,
+      ]);
     }
+    assert.equal(
+      entry.downloadUrls.some(
+        (u) =>
+          u.startsWith('https://nightcord.esahhk.xyz/app/releases/') ||
+          u.startsWith('https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/'),
+      ),
+      false,
+    );
   }
 });
 
@@ -387,35 +395,17 @@ test('App manifest checks official website (/app/update.json -> /app/version.jso
   assert.ok(visited[0].startsWith(OFFICIAL_APP_UPDATE_MANIFEST_URL));
   assert.ok(visited[1].startsWith(OFFICIAL_APP_VERSION_MANIFEST_URL));
   assert.ok(visited[2].startsWith(OFFICIAL_APP_CATALOG_URL));
-  assert.equal(
-    res.downloadUrls[0],
+  assert.deepEqual(res.downloadUrls, [
     'https://download.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
-  );
-  assert.ok(
-    res.downloadUrls.includes(
-      'https://nightcord.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
-    ),
-  );
-  assert.ok(
-    res.downloadUrls.includes(
-      'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
-    ),
-  );
-  assert.equal(
-    res.downloadUrls[res.downloadUrls.length - 1],
     'https://github.com/esahhk/nightcord-software/releases/download/v2.8.2/Nightcord-v2.8.2-android-release.apk',
-  );
+  ]);
 });
 
-test('Installer download tries download.esahhk.xyz -> nightcord.esahhk.xyz -> GitHub raw -> GitHub Releases', async () => {
+test('Installer download tries download.esahhk.xyz first and falls back to GitHub Releases', async () => {
   const validBytes = Buffer.from('REAL-APK-BINARY-PAYLOAD');
   const validSha = crypto.createHash('sha256').update(validBytes).digest('hex');
   const downloadServerUrl =
     'https://download.esahhk.xyz/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
-  const officialUrl =
-    'https://nightcord.esahhk.xyz/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
-  const githubRawUrl =
-    'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
   const githubUrl =
     'https://github.com/esahhk/nightcord-software/releases/download/v2.8.3/Nightcord-v2.8.3-android-release.apk';
 
@@ -424,7 +414,7 @@ test('Installer download tries download.esahhk.xyz -> nightcord.esahhk.xyz -> Gi
   const result = await downloadAndVerifyInstallerWithFallback({
     update: {
       sha256: validSha,
-      downloadUrls: [downloadServerUrl, officialUrl, githubRawUrl, githubUrl],
+      downloadUrls: [downloadServerUrl, githubUrl],
     },
     onDiagnosticError: (ev) => diag.push(ev),
     fetchImpl: async (url) => {
@@ -438,10 +428,7 @@ test('Installer download tries download.esahhk.xyz -> nightcord.esahhk.xyz -> Gi
           arrayBuffer: async () => corrupted,
         };
       }
-      if (url === officialUrl) {
-        return { ok: false, status: 404, headers: { get: () => 'text/plain' } };
-      }
-      if (url === githubRawUrl) {
+      if (url === githubUrl) {
         return {
           ok: true,
           status: 200,
@@ -453,24 +440,46 @@ test('Installer download tries download.esahhk.xyz -> nightcord.esahhk.xyz -> Gi
     },
   });
 
-  assert.deepEqual(attempts, [downloadServerUrl, officialUrl, githubRawUrl]);
-  assert.equal(result.sourceUrl, githubRawUrl);
+  assert.deepEqual(attempts, [downloadServerUrl, githubUrl]);
+  assert.equal(result.sourceUrl, githubUrl);
   assert.equal(result.fallbackUsed, true);
   assert.equal(result.sha256, validSha);
   assert.equal(diag[0].type, 'APP_UPDATE_SHA256_MISMATCH');
-  assert.equal(diag[1].type, 'APP_UPDATE_DOWNLOAD_FAILED');
   assert.equal(isTrustedAppUpdateUrl(downloadServerUrl), true);
-  assert.equal(isTrustedAppUpdateUrl(officialUrl), true);
+  assert.equal(isTrustedAppUpdateUrl(githubUrl), true);
 });
 
-test('Release URL builders encode spaces/special characters and reject mismatched platform artifacts', () => {
+test('Linux enforces SHA-256 validation, URL builders encode filenames, and mismatched artifacts are rejected', () => {
   assert.equal(
     buildPrimaryDownloadServerUrl('v2.7.7', 'Nightcord 2.7.7.apk'),
     'https://download.esahhk.xyz/app/releases/2.7.7/Nightcord%202.7.7.apk',
   );
-  assert.equal(
-    buildGithubRawReleaseUrl('v2.7.7', 'Nightcord 2.7.7.apk'),
-    'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases/2.7.7/Nightcord%202.7.7.apk',
+
+  const linuxValid = makeAppUpdateJson({
+    linux: {
+      latestVersion: '2.8.0',
+      fileName: 'Nightcord-v2.8.0-linux-x64.tar.gz',
+      downloadUrl:
+        'https://github.com/esahhk/nightcord-software/releases/download/v2.8.0/Nightcord-v2.8.0-linux-x64.tar.gz',
+    },
+  });
+  const linuxEval = evaluateAppUpdate('2.7.0', parseAppUpdateManifest(linuxValid, 'linux'));
+  assert.deepEqual(linuxEval.downloadUrls, [
+    'https://download.esahhk.xyz/app/releases/2.8.0/Nightcord-v2.8.0-linux-x64.tar.gz',
+    'https://github.com/esahhk/nightcord-software/releases/download/v2.8.0/Nightcord-v2.8.0-linux-x64.tar.gz',
+  ]);
+  assert.equal(linuxEval.actionUrl, linuxEval.downloadUrls[0]);
+
+  const linuxMissingSha = makeAppUpdateJson({
+    linux: {
+      latestVersion: '2.8.0',
+      sha256: '',
+      fileName: 'Nightcord-v2.8.0-linux-x64.tar.gz',
+    },
+  });
+  assert.throws(
+    () => evaluateAppUpdate('2.7.0', parseAppUpdateManifest(linuxMissingSha, 'linux')),
+    /SHA-256/,
   );
 
   const mismatchedAndroid = makeAppUpdateJson({

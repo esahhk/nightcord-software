@@ -273,8 +273,29 @@ for (const [label, src] of [
 }
 
 const EXPECTED_DOWNLOAD_SERVER_HOST = 'download.esahhk.xyz';
-const EXPECTED_GITHUB_RAW_RELEASE_BASE =
+const DEAD_GITHUB_RAW_RELEASE_BASE =
   'https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases';
+const DEAD_OFFICIAL_RELEASE_PREFIX = 'https://nightcord.esahhk.xyz/app/releases/';
+
+assert(
+  iosCacheSwift.includes('isExcludedWebPath') &&
+    iosCacheSwift.includes('"/app"') &&
+    iosCacheSwift.includes('"/admin"') &&
+    iosCacheSwift.includes('"/cdn-cgi"') &&
+    iosCacheSwift.includes('".apk"'),
+  'iOS NightcordWebCacheManager.swift must exclude /app, /admin, /cdn-cgi, and installer extensions',
+);
+
+const sharedAppUpdater = fs.readFileSync(
+  path.join(ROOT, 'clients/shared/app-updater-core.mjs'),
+  'utf8',
+);
+assert(
+  sharedAppUpdater.includes("entry.platform === 'linux'") &&
+    !sharedAppUpdater.includes('officialSiteMirrorUrl') &&
+    !sharedAppUpdater.includes('buildGithubRawReleaseUrl(entry.latestVersion'),
+  'Shared app-updater-core.mjs must enforce Linux SHA-256 and exclude dead installer mirrors from candidates',
+);
 
 const androidAppUpdater = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordAppUpdater.java'),
@@ -285,7 +306,8 @@ assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'Android N
 assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'Android NightcordAppUpdater must support official /app/releases/catalog.json');
 assert(androidAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Android NightcordAppUpdater must fall back to esahhk/nightcord-software/main/update.json');
 assert(androidAppUpdater.includes(EXPECTED_DOWNLOAD_SERVER_HOST), 'Android NightcordAppUpdater must prefer download.esahhk.xyz');
-assert(androidAppUpdater.includes(EXPECTED_GITHUB_RAW_RELEASE_BASE), 'Android NightcordAppUpdater must fall back to GitHub raw /app/releases');
+assert(!androidAppUpdater.includes(DEAD_GITHUB_RAW_RELEASE_BASE), 'Android NightcordAppUpdater must remove dead GitHub raw /app/releases candidate');
+assert(!androidAppUpdater.includes('buildOfficialReleaseUrl'), 'Android NightcordAppUpdater must remove dead official /app/releases candidate');
 assert(!androidAppUpdater.includes('nightcord_fan'), 'Android NightcordAppUpdater must never reference nightcord_fan');
 assert(!androidAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Android NightcordAppUpdater must never reference web /version.json');
 assert(manifestXml.includes('REQUEST_INSTALL_PACKAGES'), 'AndroidManifest must declare REQUEST_INSTALL_PACKAGES for APK self-update');
@@ -303,10 +325,16 @@ assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'Desktop app_
 assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'Desktop app_updater.rs must support official /app/releases/catalog.json');
 assert(rustAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Desktop app_updater.rs must fall back to esahhk/nightcord-software/main/update.json');
 assert(rustAppUpdater.includes(EXPECTED_DOWNLOAD_SERVER_HOST), 'Desktop app_updater.rs must prefer download.esahhk.xyz');
-assert(rustAppUpdater.includes(EXPECTED_GITHUB_RAW_RELEASE_BASE), 'Desktop app_updater.rs must fall back to GitHub raw /app/releases');
+assert(!rustAppUpdater.includes(DEAD_GITHUB_RAW_RELEASE_BASE), 'Desktop app_updater.rs must remove dead GitHub raw /app/releases candidate');
+assert(!rustAppUpdater.includes('build_official_release_url'), 'Desktop app_updater.rs must remove dead official /app/releases candidate');
+assert(rustAppUpdater.includes('platform == "linux"'), 'Desktop app_updater.rs must enforce SHA-256 for Linux installers');
 assert(!rustAppUpdater.includes('nightcord_fan'), 'Desktop app_updater.rs must never reference nightcord_fan');
 assert(!rustAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Desktop app_updater.rs must never reference web /version.json');
 assert(rustLib.includes('mod app_updater'), 'Desktop lib.rs must wire app_updater');
+assert(
+  rustLib.includes('app_updater::download_and_verify_installer') && !rustLib.includes('upd_info.release_url'),
+  'Desktop lib.rs must download & SHA-256 verify Linux installers via download.esahhk.xyz -> GitHub Releases instead of opening release_url',
+);
 
 const iosAppUpdater = fs.readFileSync(
   path.join(ROOT, 'clients/ios/ios/App/App/NightcordAppUpdater.swift'),
@@ -317,13 +345,14 @@ assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'iOS Nightcord
 assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'iOS NightcordAppUpdater.swift must support official /app/releases/catalog.json');
 assert(iosAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'iOS NightcordAppUpdater.swift must fall back to esahhk/nightcord-software/main/update.json');
 assert(iosAppUpdater.includes(EXPECTED_DOWNLOAD_SERVER_HOST), 'iOS NightcordAppUpdater.swift must include download.esahhk.xyz');
-assert(iosAppUpdater.includes(EXPECTED_GITHUB_RAW_RELEASE_BASE), 'iOS NightcordAppUpdater.swift must include GitHub raw /app/releases');
+assert(!iosAppUpdater.includes(DEAD_GITHUB_RAW_RELEASE_BASE) && !iosAppUpdater.includes('githubRawReleaseBase'), 'iOS NightcordAppUpdater.swift must remove dead GitHub raw /app/releases candidate');
+assert(!iosAppUpdater.includes('officialSiteOrigin') && iosAppUpdater.includes('buildEncodedReleaseURL(prefix: "\\(downloadSiteOrigin)/app/releases"'), 'iOS NightcordAppUpdater.swift must remove dead official /app/releases candidate');
 assert(!iosAppUpdater.includes('nightcord_fan'), 'iOS NightcordAppUpdater.swift must never reference nightcord_fan');
 assert(!iosAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'iOS NightcordAppUpdater.swift must never reference web /version.json');
 assert(iosPbxproj.includes('NightcordAppUpdater.swift in Sources'), 'Xcode project must compile NightcordAppUpdater.swift');
 
 const updateManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'update.json'), 'utf8'));
-for (const platformKey of ['android', 'windows', 'ios']) {
+for (const platformKey of ['android', 'windows', 'ios', 'linux']) {
   assert(
     updateManifest.platforms?.[platformKey]?.latestVersion,
     `Root update.json must include platforms.${platformKey}.latestVersion`,

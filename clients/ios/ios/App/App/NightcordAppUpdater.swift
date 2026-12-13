@@ -3,11 +3,8 @@ import os.log
 
 final class NightcordAppUpdater {
 
-    static let officialSiteHost = "nightcord.esahhk.xyz"
-    static let officialSiteOrigin = "https://nightcord.esahhk.xyz"
     static let downloadSiteHost = "download.esahhk.xyz"
     static let downloadSiteOrigin = "https://download.esahhk.xyz"
-    static let githubRawReleaseBase = "https://raw.githubusercontent.com/esahhk/nightcord-software/main/app/releases"
     static let officialAppUpdateManifestURL = "https://nightcord.esahhk.xyz/app/update.json"
     static let officialAppVersionManifestURL = "https://nightcord.esahhk.xyz/app/version.json"
     static let officialAppCatalogURL = "https://nightcord.esahhk.xyz/app/releases/catalog.json"
@@ -369,13 +366,8 @@ final class NightcordAppUpdater {
             candidateStrings.append("\(downloadSiteOrigin)\(relPath)")
         }
         candidateStrings.append(buildEncodedReleaseURL(prefix: "\(downloadSiteOrigin)/app/releases", version: latestRaw, fileName: fileName))
-        if let relPath = catalogRelPath {
-            candidateStrings.append("\(officialSiteOrigin)\(relPath)")
-        }
-        candidateStrings.append(buildEncodedReleaseURL(prefix: "\(officialSiteOrigin)/app/releases", version: latestRaw, fileName: fileName))
-        candidateStrings.append(buildEncodedReleaseURL(prefix: githubRawReleaseBase, version: latestRaw, fileName: fileName))
-        candidateStrings.append(ios["releaseUrl"] as? String ?? "")
         candidateStrings.append(ios["downloadUrl"] as? String ?? "")
+        candidateStrings.append(ios["releaseUrl"] as? String ?? "")
 
         var pickedURL: URL?
         for raw in candidateStrings {
