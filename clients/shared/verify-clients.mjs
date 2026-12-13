@@ -79,11 +79,13 @@ for (const rel of requiredPaths) {
   assert(fs.existsSync(path.join(ROOT, rel)), `Missing required client file: ${rel}`);
 }
 
+const EXPECTED_OFFICIAL_VERSION_URL = 'https://nightcord.esahhk.xyz/version.json';
 const EXPECTED_VERSION_URL = 'https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json';
 
 // 3. Validate shared offline bundle core + desktop config & security invariants.
 const sharedCore = fs.readFileSync(path.join(ROOT, 'clients/shared/offline-bundle-core.mjs'), 'utf8');
-assert(sharedCore.includes(EXPECTED_VERSION_URL), 'Shared offline core must point to GitHub version.json');
+assert(sharedCore.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Shared offline core must prefer official nightcord.esahhk.xyz/version.json');
+assert(sharedCore.includes(EXPECTED_VERSION_URL), 'Shared offline core must keep GitHub version.json fallback');
 
 const cargoToml = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/Cargo.toml'), 'utf8');
 assert(/tauri\s*=\s*\{[^}]*version\s*=\s*"2\.1[2-9]/.test(cargoToml), 'Cargo.toml must pin tauri >= 2.12 for on_permission_request');
@@ -97,7 +99,8 @@ const capFile = JSON.parse(fs.readFileSync(path.join(ROOT, 'clients/desktop/src-
 assert(Array.isArray(capFile.permissions) && capFile.permissions.length === 0, 'Tauri capabilities must stay minimal empty permissions');
 
 const rustCache = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/src/cache.rs'), 'utf8');
-assert(rustCache.includes(EXPECTED_VERSION_URL), 'Desktop cache.rs must check GitHub version.json first');
+assert(rustCache.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Desktop cache.rs must check official website /version.json first');
+assert(rustCache.includes(EXPECTED_VERSION_URL), 'Desktop cache.rs must keep GitHub version.json fallback');
 assert(rustCache.includes('UsingLocal'), 'Desktop cache.rs must support zero-download UsingLocal state');
 
 const rustLib = fs.readFileSync(path.join(ROOT, 'clients/desktop/src-tauri/src/lib.rs'), 'utf8');
@@ -133,7 +136,8 @@ const androidCache = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordWebCacheManager.java'),
   'utf8',
 );
-assert(androidCache.includes(EXPECTED_VERSION_URL), 'Android NightcordWebCacheManager must check GitHub version.json first');
+assert(androidCache.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Android NightcordWebCacheManager must check official website /version.json first');
+assert(androidCache.includes(EXPECTED_VERSION_URL), 'Android NightcordWebCacheManager must keep GitHub version.json fallback');
 assert(androidCache.includes('USING_LOCAL_VERSION'), 'Android cache manager must skip downloads when version matches');
 assert(androidCache.includes('SOURCE_APK_BUILTIN'), 'Android cache manager must support APK built-in Tier 2 fallback');
 assert(androidCache.includes('SOURCE_HISTORICAL_CACHE'), 'Android cache manager must support historical cache Tier 3 fallback');
@@ -176,7 +180,8 @@ assert(iosPlist.includes('NSAllowsLocalNetworking'), 'iOS Info.plist must allow 
 assert(!iosPlist.includes('<key>NSAllowsArbitraryLoads</key>\n\t\t<true/>'), 'iOS Info.plist must not enable NSAllowsArbitraryLoads');
 
 const iosCacheSwift = fs.readFileSync(path.join(ROOT, 'clients/ios/ios/App/App/NightcordWebCacheManager.swift'), 'utf8');
-assert(iosCacheSwift.includes(EXPECTED_VERSION_URL), 'iOS NightcordWebCacheManager.swift must check GitHub version.json first');
+assert(iosCacheSwift.includes(EXPECTED_OFFICIAL_VERSION_URL), 'iOS NightcordWebCacheManager.swift must check official website /version.json first');
+assert(iosCacheSwift.includes(EXPECTED_VERSION_URL), 'iOS NightcordWebCacheManager.swift must keep GitHub version.json fallback');
 assert(iosCacheSwift.includes('usingLocalVersion'), 'iOS cache manager must support zero-download version match skip');
 assert(iosCacheSwift.includes('SHA256.hash'), 'iOS cache manager must verify SHA-256 checksums');
 
@@ -217,9 +222,23 @@ for (const marker of [
   '*.tar.gz',
   '*.ipa',
   'release-assets/update.json',
+  'actions/checkout@v7',
+  'actions/setup-node@v7',
+  'actions/upload-artifact@v7',
+  'actions/download-artifact@v8',
+  'actions/setup-java@v6',
+  'gradle/actions/setup-gradle@v6',
+  'android-actions/setup-android@v4',
+  'softprops/action-gh-release@v3',
 ]) {
   assert(releaseWorkflow.includes(marker), `Release workflow missing expected target marker: ${marker}`);
 }
+assert(!releaseWorkflow.includes('actions/checkout@v4'), 'Workflow must not use deprecated Node 20 actions/checkout@v4');
+assert(!releaseWorkflow.includes('actions/setup-node@v4'), 'Workflow must not use deprecated Node 20 actions/setup-node@v4');
+assert(!releaseWorkflow.includes('actions/upload-artifact@v4'), 'Workflow must not use deprecated Node 20 actions/upload-artifact@v4');
+assert(!releaseWorkflow.includes('actions/download-artifact@v4'), 'Workflow must not use deprecated Node 20 actions/download-artifact@v4');
+assert(!releaseWorkflow.includes('actions/setup-java@v4'), 'Workflow must not use deprecated Node 20 actions/setup-java@v4');
+assert(!releaseWorkflow.includes('gradle/actions/setup-gradle@v4'), 'Workflow must not use deprecated Node 20 gradle/actions/setup-gradle@v4');
 
 const androidAppGradle = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/build.gradle'),
@@ -235,19 +254,34 @@ for (const envName of [
   assert(releaseWorkflow.includes(envName), `Release workflow missing expected signing env var: ${envName}`);
 }
 
-// 7. Validate strict decoupling between native App updater (update.json) and Web cache updater (version.json).
+// 7. Validate strict decoupling and website-first -> GitHub fallback across App updater and Web cache updater.
+const EXPECTED_OFFICIAL_APP_UPDATE_URL = 'https://nightcord.esahhk.xyz/app/update.json';
+const EXPECTED_OFFICIAL_APP_VERSION_URL = 'https://nightcord.esahhk.xyz/app/version.json';
+const EXPECTED_OFFICIAL_APP_CATALOG_URL = 'https://nightcord.esahhk.xyz/app/releases/catalog.json';
 const EXPECTED_APP_UPDATE_URL = 'https://raw.githubusercontent.com/esahhk/nightcord-software/main/update.json';
-assert(!rustCache.includes('update.json'), 'Desktop web cache.rs must never reference update.json');
-assert(!androidCache.includes('update.json'), 'Android web cache manager must never reference update.json');
-assert(!iosCacheSwift.includes('update.json'), 'iOS web cache manager must never reference update.json');
-assert(!sharedCore.includes('update.json'), 'Shared web offline core must never reference update.json');
+for (const [label, src] of [
+  ['Desktop cache.rs', rustCache],
+  ['Android NightcordWebCacheManager.java', androidCache],
+  ['iOS NightcordWebCacheManager.swift', iosCacheSwift],
+  ['Shared offline-bundle-core.mjs', sharedCore],
+]) {
+  assert(!src.includes('update.json'), `${label} must never reference update.json`);
+  assert(!src.includes('/app/update'), `${label} must never reference /app/update`);
+  assert(!src.includes('/app/version'), `${label} must never reference /app/version`);
+  assert(!src.includes('/app/releases'), `${label} must never reference /app/releases`);
+  assert(!src.includes('nightcord-software'), `${label} must never reference nightcord-software`);
+}
 
 const androidAppUpdater = fs.readFileSync(
   path.join(ROOT, 'clients/android/android/app/src/main/java/xyz/esahhk/nightcord/NightcordAppUpdater.java'),
   'utf8',
 );
-assert(androidAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Android NightcordAppUpdater must point to esahhk/nightcord-software/main/update.json');
+assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_UPDATE_URL), 'Android NightcordAppUpdater must check official /app/update.json first');
+assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'Android NightcordAppUpdater must support official /app/version.json');
+assert(androidAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'Android NightcordAppUpdater must support official /app/releases/catalog.json');
+assert(androidAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Android NightcordAppUpdater must fall back to esahhk/nightcord-software/main/update.json');
 assert(!androidAppUpdater.includes('nightcord_fan'), 'Android NightcordAppUpdater must never reference nightcord_fan');
+assert(!androidAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Android NightcordAppUpdater must never reference web /version.json');
 assert(manifestXml.includes('REQUEST_INSTALL_PACKAGES'), 'AndroidManifest must declare REQUEST_INSTALL_PACKAGES for APK self-update');
 assert(mainActivity.includes('NightcordAppUpdater'), 'MainActivity must wire NightcordAppUpdater');
 assert(mainActivity.includes('OFFLINE_USING_CACHED'), 'MainActivity must handle OFFLINE_USING_CACHED cleanly');
@@ -256,16 +290,24 @@ const rustAppUpdater = fs.readFileSync(
   path.join(ROOT, 'clients/desktop/src-tauri/src/app_updater.rs'),
   'utf8',
 );
-assert(rustAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Desktop app_updater.rs must point to esahhk/nightcord-software/main/update.json');
+assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_UPDATE_URL), 'Desktop app_updater.rs must check official /app/update.json first');
+assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'Desktop app_updater.rs must support official /app/version.json');
+assert(rustAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'Desktop app_updater.rs must support official /app/releases/catalog.json');
+assert(rustAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'Desktop app_updater.rs must fall back to esahhk/nightcord-software/main/update.json');
 assert(!rustAppUpdater.includes('nightcord_fan'), 'Desktop app_updater.rs must never reference nightcord_fan');
+assert(!rustAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'Desktop app_updater.rs must never reference web /version.json');
 assert(rustLib.includes('mod app_updater'), 'Desktop lib.rs must wire app_updater');
 
 const iosAppUpdater = fs.readFileSync(
   path.join(ROOT, 'clients/ios/ios/App/App/NightcordAppUpdater.swift'),
   'utf8',
 );
-assert(iosAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'iOS NightcordAppUpdater.swift must point to esahhk/nightcord-software/main/update.json');
+assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_UPDATE_URL), 'iOS NightcordAppUpdater.swift must check official /app/update.json first');
+assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_VERSION_URL), 'iOS NightcordAppUpdater.swift must support official /app/version.json');
+assert(iosAppUpdater.includes(EXPECTED_OFFICIAL_APP_CATALOG_URL), 'iOS NightcordAppUpdater.swift must support official /app/releases/catalog.json');
+assert(iosAppUpdater.includes(EXPECTED_APP_UPDATE_URL), 'iOS NightcordAppUpdater.swift must fall back to esahhk/nightcord-software/main/update.json');
 assert(!iosAppUpdater.includes('nightcord_fan'), 'iOS NightcordAppUpdater.swift must never reference nightcord_fan');
+assert(!iosAppUpdater.includes(EXPECTED_OFFICIAL_VERSION_URL), 'iOS NightcordAppUpdater.swift must never reference web /version.json');
 assert(iosPbxproj.includes('NightcordAppUpdater.swift in Sources'), 'Xcode project must compile NightcordAppUpdater.swift');
 
 const updateManifest = JSON.parse(fs.readFileSync(path.join(ROOT, 'update.json'), 'utf8'));

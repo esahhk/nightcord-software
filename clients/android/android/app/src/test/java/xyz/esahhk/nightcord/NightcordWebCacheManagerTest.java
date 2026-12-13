@@ -133,6 +133,19 @@ public class NightcordWebCacheManagerTest {
 
             JSONArray inventory = mgr272.getVersionInventoryJson();
             assertTrue(inventory.length() >= 2);
+            assertTrue(transport.versionRequests.stream().anyMatch(u -> u.startsWith("https://nightcord.esahhk.xyz/version.json")));
+            assertTrue(transport.versionRequests.stream().anyMatch(u -> u.contains("raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json")));
+
+            try {
+                NightcordWebCacheManager.parseRemoteVersionJson("<!doctype html><html><body>SPA</body></html>".getBytes(StandardCharsets.UTF_8));
+                fail("Expected HTML fallback rejection");
+            } catch (IOException expected) {
+            }
+            try {
+                NightcordWebCacheManager.parseRemoteVersionJson("{\"schemaVersion\":1,\"platforms\":{\"android\":{}}}".getBytes(StandardCharsets.UTF_8));
+                fail("Expected native manifest rejection");
+            } catch (IOException expected) {
+            }
         } finally {
             deleteDir(tmpDir);
         }
@@ -185,6 +198,7 @@ public class NightcordWebCacheManagerTest {
         String failAssetPath = null;
         String lastVersionUrl = "";
         final AtomicInteger siteRequests = new AtomicInteger(0);
+        final java.util.List<String> versionRequests = new java.util.ArrayList<>();
         final Map<String, byte[]> siteFiles = new HashMap<>();
 
         void setSiteVersion(String ver) {
@@ -213,7 +227,12 @@ public class NightcordWebCacheManagerTest {
         public byte[] fetchUrlBytes(String url, Map<String, String> headers, int connectTimeoutMs, int readTimeoutMs)
             throws IOException {
             if (url.contains("version.json")) {
+                versionRequests.add(url);
                 lastVersionUrl = url;
+                if (url.startsWith("https://nightcord.esahhk.xyz/")) {
+                    // Simulate SPA HTML fallback on official /version.json so GitHub fallback is verified
+                    return "<!doctype html><html><body>SPA</body></html>".getBytes(StandardCharsets.UTF_8);
+                }
                 return ("{\"version\":\"" + remoteVersion + "\"}").getBytes(StandardCharsets.UTF_8);
             }
             siteRequests.incrementAndGet();

@@ -129,7 +129,7 @@ const LANDING_HTML = `<!doctype html>
         <div>
           <h1>Nightcord Multi-Platform Clients</h1>
           <p>
-            启动时优先核对 GitHub <code>version.json</code> 版本清单；一致时零站点请求直接从本地 SHA-256 验证缓存启动，不一致时在开屏加载条内完成更新并原子切换。
+            启动时优先核对官网 <code>/version.json</code> 与 <code>/app/update.json</code>（失败自动回退 GitHub）；一致时零站点请求直接从本地 SHA-256 验证缓存启动，不一致时在开屏加载条内完成更新并原子切换。
           </p>
         </div>
       </section>

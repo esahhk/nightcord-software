@@ -516,6 +516,8 @@ fn present_app_update_window(
                 if upd_info.platform != "windows" {
                     let target = if app_updater::is_trusted_update_url(&upd_info.release_url) {
                         upd_info.release_url.clone()
+                    } else if !upd_info.download_urls.is_empty() {
+                        upd_info.download_urls[0].clone()
                     } else {
                         upd_info.download_url.clone()
                     };
@@ -547,6 +549,23 @@ fn present_app_update_window(
 
                 match res {
                     Ok(installer_path) => {
+                        if let Err(reason) =
+                            app_updater::verify_file_sha256(&installer_path, &upd_info.sha256)
+                        {
+                            let _ = std::fs::remove_file(&installer_path);
+                            let msg = format!("安装前复检 SHA-256 失败，已清理损坏安装包：{reason}");
+                            app_updater::record_updater_diagnostic(
+                                &diag_bg,
+                                "APP_UPDATE_SHA256_MISMATCH",
+                                "ERROR",
+                                &msg,
+                            );
+                            if let Some(upd_win) = app_bg.get_webview_window("updater") {
+                                push_updater_progress(&upd_win, "error", 0, &msg);
+                            }
+                            dl_flag.store(false, Ordering::SeqCst);
+                            return;
+                        }
                         match std::process::Command::new(&installer_path).spawn() {
                             Ok(_) => {
                                 launched_flag.store(true, Ordering::SeqCst);
@@ -554,7 +573,8 @@ fn present_app_update_window(
                                 app_bg.exit(0);
                             }
                             Err(err) => {
-                                let msg = format!("无法启动安装程序: {err}");
+                                let _ = std::fs::remove_file(&installer_path);
+                                let msg = format!("无法启动安装程序（请重试更新，旧版本保持不变）: {err}");
                                 app_updater::record_updater_diagnostic(
                                     &diag_bg,
                                     "APP_UPDATE_INSTALL_FAILED",

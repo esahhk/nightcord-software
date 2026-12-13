@@ -1,13 +1,27 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 import {
   VERSION_MANIFEST_URL as WEB_VERSION_MANIFEST_URL,
   VersionedBundleStore,
 } from './offline-bundle-core.mjs';
 
-export const APP_UPDATE_MANIFEST_URL =
+export const OFFICIAL_SITE_HOST = 'nightcord.esahhk.xyz';
+export const OFFICIAL_SITE_ORIGIN = 'https://nightcord.esahhk.xyz';
+export const OFFICIAL_APP_UPDATE_MANIFEST_URL = 'https://nightcord.esahhk.xyz/app/update.json';
+export const OFFICIAL_APP_VERSION_MANIFEST_URL = 'https://nightcord.esahhk.xyz/app/version.json';
+export const OFFICIAL_APP_CATALOG_URL = 'https://nightcord.esahhk.xyz/app/releases/catalog.json';
+export const GITHUB_APP_UPDATE_MANIFEST_URL =
   'https://raw.githubusercontent.com/esahhk/nightcord-software/main/update.json';
+export const APP_UPDATE_MANIFEST_URL = GITHUB_APP_UPDATE_MANIFEST_URL;
+export const APP_UPDATE_MANIFEST_URLS = Object.freeze([
+  OFFICIAL_APP_UPDATE_MANIFEST_URL,
+  OFFICIAL_APP_VERSION_MANIFEST_URL,
+  OFFICIAL_APP_CATALOG_URL,
+  GITHUB_APP_UPDATE_MANIFEST_URL,
+]);
 
 export const ALLOWED_APP_UPDATE_HOSTS = Object.freeze([
+  OFFICIAL_SITE_HOST,
   'raw.githubusercontent.com',
   'github.com',
   'objects.githubusercontent.com',
@@ -23,16 +37,49 @@ export const SUPPORTED_APP_PLATFORMS = Object.freeze([
   'linux',
 ]);
 
-export const MAX_UPDATE_MANIFEST_BYTES = 128 * 1024;
+export const MAX_UPDATE_MANIFEST_BYTES = 512 * 1024;
 export const MAX_INSTALLER_DOWNLOAD_BYTES = 512 * 1024 * 1024;
 
-export function buildAppUpdateCheckUrl(baseUrl = APP_UPDATE_MANIFEST_URL, nowMs = Date.now()) {
+export function buildAppUpdateCheckUrl(baseUrl = OFFICIAL_APP_UPDATE_MANIFEST_URL, nowMs = Date.now()) {
   const parsed = new URL(baseUrl);
-  if (parsed.protocol !== 'https:' || parsed.hostname.toLowerCase() !== 'raw.githubusercontent.com') {
+  const host = parsed.hostname.toLowerCase();
+  if (
+    parsed.protocol !== 'https:' ||
+    (host !== OFFICIAL_SITE_HOST && host !== 'raw.githubusercontent.com' && host !== 'github.com')
+  ) {
     throw new Error(`Untrusted app update manifest URL: ${baseUrl}`);
   }
   parsed.searchParams.set('_nc_ts', String(Math.floor(Number(nowMs) || 0)));
   return parsed.toString();
+}
+
+export function getAppUpdateManifestUrls(overrideManifestUrl = null) {
+  if (overrideManifestUrl && typeof overrideManifestUrl === 'string' && overrideManifestUrl.trim()) {
+    const trimmed = overrideManifestUrl.trim();
+    if (!isTrustedAppUpdateUrl(trimmed)) {
+      throw new Error(`Untrusted app update manifest URL: ${trimmed}`);
+    }
+    return [trimmed];
+  }
+  return [...APP_UPDATE_MANIFEST_URLS];
+}
+
+export function looksLikeHtmlPayload(textOrBuffer, contentType = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return true;
+  }
+  const head = Buffer.isBuffer(textOrBuffer)
+    ? textOrBuffer.subarray(0, 256).toString('utf8')
+    : String(textOrBuffer || '').slice(0, 256);
+  const trimmed = head.trimStart().toLowerCase();
+  return (
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<head') ||
+    trimmed.startsWith('<body') ||
+    trimmed.startsWith('<?xml')
+  );
 }
 
 export function isTrustedAppUpdateUrl(rawUrl, options = {}) {
@@ -129,9 +176,85 @@ export function sha256Hex(data) {
   return crypto.createHash('sha256').update(data).digest('hex');
 }
 
+function defaultInstallerFileName(platform, latestVersion) {
+  switch (platform) {
+    case 'android':
+      return `Nightcord-v${latestVersion}-android-release.apk`;
+    case 'windows':
+      return `Nightcord-v${latestVersion}-windows-x64-setup.exe`;
+    case 'ios':
+      return `Nightcord-v${latestVersion}-ios.ipa`;
+    case 'linux':
+      return `Nightcord-v${latestVersion}-linux-x64.tar.gz`;
+    default:
+      return '';
+  }
+}
+
+export function buildOfficialReleaseUrl(version, fileName) {
+  const cleanVer = String(version || '').trim().replace(/^v/i, '');
+  const cleanFile = path.posix.basename(String(fileName || '').trim());
+  if (!cleanVer || !cleanFile || cleanFile.includes('..') || cleanVer.includes('..')) {
+    return '';
+  }
+  return `${OFFICIAL_SITE_ORIGIN}/app/releases/${encodeURIComponent(cleanVer)}/${encodeURIComponent(cleanFile)}`;
+}
+
+function extractManifestFromCatalog(parsed, platform) {
+  if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.releases) || parsed.releases.length === 0) {
+    return null;
+  }
+  const latestTag = typeof parsed.latestVersion === 'string' ? parsed.latestVersion.trim() : '';
+  const selected =
+    (latestTag &&
+      parsed.releases.find((rel) => rel && String(rel.version || '').trim() === latestTag)) ||
+    parsed.releases[0];
+  if (!selected || !selected.manifest || typeof selected.manifest !== 'object') {
+    return null;
+  }
+  const cloned = structuredClone(selected.manifest);
+  const entry = cloned?.platforms?.[platform];
+  if (!entry || typeof entry !== 'object') {
+    return cloned;
+  }
+  if (Array.isArray(selected.assets)) {
+    const matchedAsset =
+      selected.assets.find((a) => a && a.platform === platform && a.isPrimary) ||
+      selected.assets.find((a) => a && a.platform === platform && (!entry.fileName || a.name === entry.fileName));
+    if (matchedAsset && typeof matchedAsset.path === 'string' && matchedAsset.path.startsWith('/app/releases/')) {
+      entry.officialDownloadUrl = `${OFFICIAL_SITE_ORIGIN}${matchedAsset.path}`;
+    }
+  }
+  return cloned;
+}
+
+export function buildInstallerDownloadCandidates(entry) {
+  if (!entry || typeof entry !== 'object') {
+    return [];
+  }
+  const candidates = [];
+  const pushIfTrusted = (url) => {
+    const clean = typeof url === 'string' ? url.trim() : '';
+    if (clean && isTrustedAppUpdateUrl(clean) && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+
+  pushIfTrusted(entry.officialDownloadUrl);
+  const fileName = entry.fileName || defaultInstallerFileName(entry.platform, entry.latestVersion);
+  if (entry.platform !== 'ios') {
+    pushIfTrusted(buildOfficialReleaseUrl(entry.latestVersion, fileName));
+  }
+  pushIfTrusted(entry.downloadUrl);
+  return candidates;
+}
+
 export function parseAppUpdateManifest(manifestJsonText, platform) {
   if (typeof platform !== 'string' || !SUPPORTED_APP_PLATFORMS.includes(platform)) {
     throw new Error(`Unsupported platform: ${platform}`);
+  }
+  if (typeof manifestJsonText === 'string' && looksLikeHtmlPayload(manifestJsonText)) {
+    throw new Error('Expected JSON manifest, received HTML fallback');
   }
   let parsed;
   try {
@@ -139,6 +262,11 @@ export function parseAppUpdateManifest(manifestJsonText, platform) {
   } catch {
     throw new Error('Malformed update.json payload');
   }
+
+  if (parsed && typeof parsed === 'object' && !parsed.platforms && Array.isArray(parsed.releases)) {
+    parsed = extractManifestFromCatalog(parsed, platform);
+  }
+
   if (!parsed || typeof parsed !== 'object' || !parsed.platforms || typeof parsed.platforms !== 'object') {
     throw new Error('update.json missing platforms object');
   }
@@ -162,26 +290,39 @@ export function parseAppUpdateManifest(manifestJsonText, platform) {
   }
 
   const downloadUrl = typeof entry.downloadUrl === 'string' ? entry.downloadUrl.trim() : '';
+  const officialDownloadUrl =
+    typeof entry.officialDownloadUrl === 'string' && entry.officialDownloadUrl.trim()
+      ? entry.officialDownloadUrl.trim()
+      : '';
   const releaseUrl = typeof entry.releaseUrl === 'string' ? entry.releaseUrl.trim() : '';
   const appStoreUrl = typeof entry.appStoreUrl === 'string' ? entry.appStoreUrl.trim() : '';
   const sha256 = typeof entry.sha256 === 'string' ? entry.sha256.trim().toLowerCase() : '';
   const changelog = typeof entry.changelog === 'string' ? entry.changelog.trim() : '';
   const size = Number.isFinite(Number(entry.size)) ? Math.max(0, Number(entry.size)) : 0;
+  const fileName =
+    typeof entry.fileName === 'string' && entry.fileName.trim()
+      ? entry.fileName.trim()
+      : defaultInstallerFileName(platform, latestVersion);
 
-  return {
+  const normalized = {
     platform,
     latestVersion,
     minimumVersion: minimumRaw,
     forceUpdate: Boolean(entry.forceUpdate),
     changelog,
     downloadUrl,
+    officialDownloadUrl:
+      officialDownloadUrl ||
+      (platform !== 'ios' ? buildOfficialReleaseUrl(latestVersion, fileName) : ''),
     releaseUrl,
     appStoreUrl,
     sha256,
     size,
-    fileName: typeof entry.fileName === 'string' ? entry.fileName.trim() : '',
+    fileName,
     publishedAt: typeof entry.publishedAt === 'string' ? entry.publishedAt.trim() : '',
   };
+  normalized.downloadUrls = buildInstallerDownloadCandidates(normalized);
+  return normalized;
 }
 
 export function evaluateAppUpdate(currentVersion, entry) {
@@ -200,13 +341,18 @@ export function evaluateAppUpdate(currentVersion, entry) {
       currentVersion,
       latestVersion: entry.latestVersion,
       minimumVersion: entry.minimumVersion,
+      downloadUrls: [],
       entry,
     };
   }
 
   const mandatory = Boolean(entry.forceUpdate || belowMinimum);
   const actionUrl = pickPlatformActionUrl(entry);
-  if (!actionUrl) {
+  const downloadUrls =
+    entry.platform === 'ios'
+      ? [actionUrl].filter(Boolean)
+      : buildInstallerDownloadCandidates(entry);
+  if (!actionUrl && downloadUrls.length === 0) {
     throw new Error(`No trusted HTTPS update URL available for ${entry.platform}`);
   }
   if ((entry.platform === 'android' || entry.platform === 'windows') && !isValidSha256Hex(entry.sha256)) {
@@ -222,7 +368,8 @@ export function evaluateAppUpdate(currentVersion, entry) {
     latestVersion: entry.latestVersion,
     minimumVersion: entry.minimumVersion,
     belowMinimum,
-    actionUrl,
+    actionUrl: actionUrl || downloadUrls[0],
+    downloadUrls,
     entry,
   };
 }
@@ -236,91 +383,91 @@ export function pickPlatformActionUrl(entry) {
     }
     return '';
   }
-  if (isTrustedAppUpdateUrl(entry.downloadUrl)) {
-    return entry.downloadUrl;
-  }
-  return '';
+  const candidates = buildInstallerDownloadCandidates(entry);
+  return candidates[0] || '';
 }
 
 /**
- * Checks native app updates strictly via esahhk/nightcord-software update.json.
+ * Checks native app updates preferring the official website (/app/update.json, /app/version.json,
+ * /app/releases/catalog.json) and automatically falling back to esahhk/nightcord-software update.json.
  * Never reads esahhk/nightcord_fan version.json and never blocks app startup on network errors.
  */
 export async function checkAppUpdateOnLaunch({
   platform,
   currentVersion,
   fetchImpl = globalThis.fetch,
-  manifestUrl = APP_UPDATE_MANIFEST_URL,
+  manifestUrl = null,
+  manifestUrls = null,
   nowMs = Date.now(),
   onDiagnosticError = null,
 }) {
-  const checkedUrl = buildAppUpdateCheckUrl(manifestUrl, nowMs);
-  let bodyText = '';
-  try {
-    const response = await fetchImpl(checkedUrl, {
-      headers: {
-        Accept: 'application/json',
-        'Cache-Control': 'no-cache',
-      },
-    });
-    if (!response || !response.ok) {
-      const code = response ? response.status : 0;
-      throw new Error(`HTTP ${code} checking native update.json`);
-    }
-    bodyText = await response.text();
-    if (Buffer.byteLength(bodyText, 'utf8') > MAX_UPDATE_MANIFEST_BYTES) {
-      throw new Error('update.json exceeds max size limit');
-    }
-  } catch (err) {
-    if (typeof onDiagnosticError === 'function') {
-      onDiagnosticError({
-        type: 'APP_UPDATE_CHECK_FAILED',
-        severity: 'WARN',
-        url: checkedUrl,
-        message: err instanceof Error ? err.message : String(err),
+  const candidates = Array.isArray(manifestUrls) && manifestUrls.length > 0
+    ? manifestUrls
+    : getAppUpdateManifestUrls(manifestUrl);
+
+  const attemptErrors = [];
+  for (const candidateUrl of candidates) {
+    const checkedUrl = buildAppUpdateCheckUrl(candidateUrl, nowMs);
+    try {
+      const response = await fetchImpl(checkedUrl, {
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache',
+        },
       });
+      if (!response || !response.ok) {
+        const code = response ? response.status : 0;
+        throw new Error(`HTTP ${code} checking ${candidateUrl}`);
+      }
+      const contentType =
+        typeof response.headers?.get === 'function' ? response.headers.get('content-type') || '' : '';
+      const bodyText = await response.text();
+      if (Buffer.byteLength(bodyText, 'utf8') > MAX_UPDATE_MANIFEST_BYTES) {
+        throw new Error(`Manifest exceeds max size limit from ${candidateUrl}`);
+      }
+      if (looksLikeHtmlPayload(bodyText, contentType)) {
+        throw new Error(`HTML fallback received instead of JSON from ${candidateUrl}`);
+      }
+      const entry = parseAppUpdateManifest(bodyText, platform);
+      const evaluation = evaluateAppUpdate(currentVersion, entry);
+      return {
+        ...evaluation,
+        canContinueStartup: !evaluation.mandatory,
+        checkedUrl,
+        sourceUrl: candidateUrl,
+        fallbackUsed: attemptErrors.length > 0,
+        attemptErrors,
+        webManifestTouched: false,
+      };
+    } catch (err) {
+      attemptErrors.push(`${candidateUrl}: ${err instanceof Error ? err.message : String(err)}`);
     }
-    return {
-      status: 'check_failed_continue',
-      updateAvailable: false,
-      mandatory: false,
-      allowLater: true,
-      canContinueStartup: true,
-      checkedUrl,
-      webManifestTouched: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
   }
 
-  try {
-    const entry = parseAppUpdateManifest(bodyText, platform);
-    const evaluation = evaluateAppUpdate(currentVersion, entry);
-    return {
-      ...evaluation,
-      canContinueStartup: !evaluation.mandatory,
-      checkedUrl,
-      webManifestTouched: false,
-    };
-  } catch (err) {
-    if (typeof onDiagnosticError === 'function') {
-      onDiagnosticError({
-        type: 'APP_UPDATE_INVALID_MANIFEST',
-        severity: 'WARN',
-        url: checkedUrl,
-        message: err instanceof Error ? err.message : String(err),
-      });
-    }
-    return {
-      status: 'check_failed_continue',
-      updateAvailable: false,
-      mandatory: false,
-      allowLater: true,
-      canContinueStartup: true,
-      checkedUrl,
-      webManifestTouched: false,
-      error: err instanceof Error ? err.message : String(err),
-    };
+  const combinedError = attemptErrors.join(' | ');
+  const isInvalidManifest = attemptErrors.some(
+    (msg) => msg.includes('Malformed') || msg.includes('HTML fallback') || msg.includes('Invalid'),
+  );
+  if (typeof onDiagnosticError === 'function') {
+    onDiagnosticError({
+      type: isInvalidManifest ? 'APP_UPDATE_INVALID_MANIFEST' : 'APP_UPDATE_CHECK_FAILED',
+      severity: 'WARN',
+      url: candidates[candidates.length - 1] || APP_UPDATE_MANIFEST_URL,
+      message: combinedError,
+    });
   }
+  return {
+    status: 'check_failed_continue',
+    updateAvailable: false,
+    mandatory: false,
+    allowLater: true,
+    canContinueStartup: true,
+    checkedUrl: buildAppUpdateCheckUrl(candidates[0], nowMs),
+    fallbackUsed: attemptErrors.length > 1,
+    attemptErrors,
+    webManifestTouched: false,
+    error: combinedError,
+  };
 }
 
 export function verifyDownloadedInstallerBytes(bytes, expectedSha256) {
@@ -339,8 +486,70 @@ export function verifyDownloadedInstallerBytes(bytes, expectedSha256) {
   return { ok, actualSha256: actual, expectedSha256: expectedSha256.trim().toLowerCase() };
 }
 
+export async function downloadAndVerifyInstallerWithFallback({
+  update,
+  fetchImpl = globalThis.fetch,
+  onDiagnosticError = null,
+}) {
+  const candidates =
+    Array.isArray(update?.downloadUrls) && update.downloadUrls.length > 0
+      ? update.downloadUrls
+      : buildInstallerDownloadCandidates(update?.entry || update);
+  const expectedSha256 = update?.entry?.sha256 || update?.sha256 || '';
+  if (!isValidSha256Hex(expectedSha256)) {
+    throw new Error('Missing expected SHA-256 digest');
+  }
+  if (candidates.length === 0) {
+    throw new Error('No trusted installer download URL available');
+  }
+
+  const errors = [];
+  for (const url of candidates) {
+    if (!isTrustedAppUpdateUrl(url)) {
+      errors.push(`${url}: untrusted host`);
+      continue;
+    }
+    try {
+      const response = await fetchImpl(url);
+      if (!response || !response.ok) {
+        throw new Error(`HTTP ${response ? response.status : 0}`);
+      }
+      const contentType =
+        typeof response.headers?.get === 'function' ? response.headers.get('content-type') || '' : '';
+      const arr = await response.arrayBuffer();
+      const buf = Buffer.from(arr);
+      if (looksLikeHtmlPayload(buf, contentType)) {
+        throw new Error('Received HTML fallback instead of binary installer');
+      }
+      const check = verifyDownloadedInstallerBytes(buf, expectedSha256);
+      if (!check.ok) {
+        throw new Error(check.reason || `SHA-256 mismatch (got ${check.actualSha256})`);
+      }
+      return {
+        bytes: buf,
+        sha256: check.actualSha256,
+        sourceUrl: url,
+        fallbackUsed: errors.length > 0,
+        attemptErrors: errors,
+      };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`${url}: ${msg}`);
+      if (typeof onDiagnosticError === 'function') {
+        onDiagnosticError({
+          type: msg.includes('SHA-256') ? 'APP_UPDATE_SHA256_MISMATCH' : 'APP_UPDATE_DOWNLOAD_FAILED',
+          severity: 'WARN',
+          url,
+          message: msg,
+        });
+      }
+    }
+  }
+  throw new Error(`All installer download sources failed: ${errors.join(' | ')}`);
+}
+
 /**
- * Coordinator proving web bundle updates (version.json) and native App updates (update.json)
+ * Coordinator proving web bundle updates (version.json) and native App updates (update.json / /app/version.json)
  * stay strictly independent when both run at startup.
  */
 export async function runDecoupledStartupChecks({
@@ -350,7 +559,8 @@ export async function runDecoupledStartupChecks({
   siteFetcher,
   fetchWebVersionManifest,
   fetchImpl,
-  appManifestUrl = APP_UPDATE_MANIFEST_URL,
+  appManifestUrl = null,
+  appManifestUrls = null,
   nowMs = Date.now(),
 }) {
   if (appManifestUrl === WEB_VERSION_MANIFEST_URL) {
@@ -363,6 +573,7 @@ export async function runDecoupledStartupChecks({
       currentVersion: nativeAppVersion,
       fetchImpl,
       manifestUrl: appManifestUrl,
+      manifestUrls: appManifestUrls,
       nowMs,
     }),
     webStore.syncWithFetcher(siteFetcher, {

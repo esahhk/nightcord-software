@@ -7,7 +7,10 @@ final class NightcordWebCacheManager {
 
     static let trustedHost = "nightcord.esahhk.xyz"
     static let trustedOrigin = "https://nightcord.esahhk.xyz"
+    static let officialVersionManifestURL = "https://nightcord.esahhk.xyz/version.json"
     static let versionManifestURL = "https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json"
+    static let versionManifestURLs = [officialVersionManifestURL, versionManifestURL]
+    static let githubWebRawBase = "https://raw.githubusercontent.com/esahhk/nightcord_fan/main"
 
     private static let maxVersionManifestBytes = 64 * 1024
     private static let maxAssetBytes = 24 * 1024 * 1024
@@ -561,35 +564,85 @@ final class NightcordWebCacheManager {
     }
 
     private func fetchRemoteVersionManifest() throws -> String {
-        guard let url = URL(string: Self.versionManifestURL) else {
-            throw FetchError.invalidPayload
+        let ts = Int64(Date().timeIntervalSince1970 * 1000.0)
+        var lastError: Error = FetchError.invalidPayload
+
+        for (index, baseURL) in Self.versionManifestURLs.enumerated() {
+            guard let url = URL(string: "\(baseURL)?_nc_ts=\(ts)&_nc_n=\(index)") else {
+                continue
+            }
+            do {
+                let data = try fetchBytes(
+                    url: url,
+                    allowedHosts: [Self.trustedHost, "raw.githubusercontent.com", "github.com"],
+                    timeoutSeconds: 6.0,
+                    maxBytes: Self.maxVersionManifestBytes,
+                    rejectHTMLContentType: true
+                )
+                return try parseRemoteVersionJson(data)
+            } catch let error {
+                lastError = error
+            }
         }
-        let data = try fetchBytes(
-            url: url,
-            allowedHosts: ["raw.githubusercontent.com", "github.com"],
-            timeoutSeconds: 6.0,
-            maxBytes: Self.maxVersionManifestBytes
-        )
-        return try parseRemoteVersionJson(data)
+        throw lastError
+    }
+
+    private func buildStaticGitHubFallbackURLs(for assetPath: String) -> [URL] {
+        let clean = assetPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard clean.hasPrefix("/"),
+              !clean.contains(".."),
+              !clean.contains("\\") else {
+            return []
+        }
+        var rawStrings: [String] = []
+        if ["/favicon.svg", "/favicon-32x32.png", "/apple-touch-icon.png", "/k-avatar-512.png"].contains(clean) {
+            rawStrings.append("\(Self.githubWebRawBase)/public\(clean)")
+        } else if clean.hasPrefix("/assets/avatars/") {
+            rawStrings.append("\(Self.githubWebRawBase)/public\(clean)")
+            rawStrings.append("\(Self.githubWebRawBase)/src\(clean)")
+        } else if clean.hasPrefix("/src/assets/") {
+            rawStrings.append("\(Self.githubWebRawBase)\(clean)")
+        }
+        return rawStrings.compactMap { URL(string: $0) }
     }
 
     private func fetchRemoteSiteAsset(_ path: String) throws -> Data {
         guard let url = URL(string: "\(Self.trustedOrigin)\(path)") else {
             throw FetchError.invalidPayload
         }
-        return try fetchBytes(
-            url: url,
-            allowedHosts: [Self.trustedHost],
-            timeoutSeconds: 15.0,
-            maxBytes: Self.maxAssetBytes
-        )
+        let isHtmlEntry = path == "/" || path == "/index.html"
+        do {
+            return try fetchBytes(
+                url: url,
+                allowedHosts: [Self.trustedHost],
+                timeoutSeconds: 15.0,
+                maxBytes: Self.maxAssetBytes,
+                rejectHTMLContentType: !isHtmlEntry
+            )
+        } catch let primaryError {
+            let fallbacks = buildStaticGitHubFallbackURLs(for: path)
+            for fbURL in fallbacks {
+                if let data = try? fetchBytes(
+                    url: fbURL,
+                    allowedHosts: ["raw.githubusercontent.com", "github.com"],
+                    timeoutSeconds: 15.0,
+                    maxBytes: Self.maxAssetBytes,
+                    rejectHTMLContentType: !isHtmlEntry
+                ),
+                   (try? validateArtifact(assetPath: path, data: data)) != nil {
+                    return data
+                }
+            }
+            throw primaryError
+        }
     }
 
     private func fetchBytes(
         url: URL,
         allowedHosts: Set<String>,
         timeoutSeconds: TimeInterval,
-        maxBytes: Int
+        maxBytes: Int,
+        rejectHTMLContentType: Bool = false
     ) throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutSeconds
@@ -628,6 +681,11 @@ final class NightcordWebCacheManager {
         guard (200...299).contains(http.statusCode) else {
             throw FetchError.httpStatus(http.statusCode)
         }
+        if rejectHTMLContentType,
+           let ct = http.value(forHTTPHeaderField: "Content-Type")?.lowercased(),
+           (ct.contains("text/html") || ct.contains("application/xhtml+xml")) {
+            throw FetchError.invalidPayload
+        }
         guard let body = resultData, body.count <= maxBytes else {
             throw FetchError.invalidPayload
         }
@@ -655,8 +713,25 @@ final class NightcordWebCacheManager {
 
     // MARK: - Parsers & Validators
 
+    private func looksLikeHTMLPrefix(_ data: Data) -> Bool {
+        let prefix = data.prefix(256)
+        guard let head = String(data: prefix, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else {
+            return false
+        }
+        return head.hasPrefix("<!doctype")
+            || head.hasPrefix("<html")
+            || head.hasPrefix("<head")
+            || head.hasPrefix("<body")
+    }
+
     private func parseRemoteVersionJson(_ data: Data) throws -> String {
+        if looksLikeHTMLPrefix(data) {
+            throw FetchError.invalidPayload
+        }
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              obj["platforms"] == nil,
               let version = normalizeRemoteVersion(obj["version"] as? String) else {
             throw FetchError.invalidPayload
         }
@@ -693,12 +768,13 @@ final class NightcordWebCacheManager {
             }
         } else {
             let lower = assetPath.lowercased()
-            if lower.hasSuffix(".js") || lower.hasSuffix(".mjs") || lower.hasSuffix(".css") {
-                let prefix = data.prefix(256)
-                if let head = String(data: prefix, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .lowercased(),
-                   head.hasPrefix("<!doctype html") || head.hasPrefix("<html") {
+            if isStaticAssetExtension(lower)
+                || lower.hasSuffix(".mp3")
+                || lower.hasSuffix(".wav")
+                || lower.hasSuffix(".ogg")
+                || lower.hasSuffix(".mp4")
+                || lower.hasSuffix(".wasm") {
+                if looksLikeHTMLPrefix(data) {
                     throw FetchError.invalidPayload
                 }
             }

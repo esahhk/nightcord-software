@@ -9,18 +9,24 @@ use url::Url;
 
 pub const TRUSTED_HOST: &str = "nightcord.esahhk.xyz";
 pub const TRUSTED_ORIGIN: &str = "https://nightcord.esahhk.xyz";
-pub const VERSION_MANIFEST_URL: &str =
+pub const OFFICIAL_VERSION_MANIFEST_URL: &str = "https://nightcord.esahhk.xyz/version.json";
+pub const GITHUB_VERSION_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json";
+pub const VERSION_MANIFEST_URL: &str = GITHUB_VERSION_MANIFEST_URL;
+pub const VERSION_MANIFEST_URLS: &[&str] =
+    &[OFFICIAL_VERSION_MANIFEST_URL, VERSION_MANIFEST_URL];
+pub const GITHUB_WEB_RAW_BASE: &str =
+    "https://raw.githubusercontent.com/esahhk/nightcord_fan/main";
 
 const MAX_VERSION_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_ASSET_BYTES: usize = 24 * 1024 * 1024;
 
 #[cfg(target_os = "windows")]
-const USER_AGENT: &str = "NightcordClient/2.7.0 (Windows)";
+const USER_AGENT: &str = concat!("NightcordClient/", env!("CARGO_PKG_VERSION"), " (Windows)");
 #[cfg(target_os = "linux")]
-const USER_AGENT: &str = "NightcordClient/2.7.0 (Linux)";
+const USER_AGENT: &str = concat!("NightcordClient/", env!("CARGO_PKG_VERSION"), " (Linux)");
 #[cfg(all(not(target_os = "windows"), not(target_os = "linux")))]
-const USER_AGENT: &str = "NightcordClient/2.7.0 (Desktop)";
+const USER_AGENT: &str = concat!("NightcordClient/", env!("CARGO_PKG_VERSION"), " (Desktop)");
 
 const CORE_PATHS: &[&str] = &[
     "/favicon.svg",
@@ -108,9 +114,40 @@ fn compute_download_percent(done: usize, total: usize) -> i32 {
     pct.clamp(5, 84)
 }
 
+fn looks_like_html_payload(bytes: &[u8], content_type: Option<&str>) -> bool {
+    if let Some(ct) = content_type {
+        let lower_ct = ct.to_ascii_lowercase();
+        if lower_ct.contains("text/html") || lower_ct.contains("application/xhtml+xml") {
+            return true;
+        }
+    }
+    let prefix_len = bytes.len().min(256);
+    let prefix = String::from_utf8_lossy(&bytes[..prefix_len])
+        .trim_start()
+        .to_ascii_lowercase();
+    prefix.starts_with("<!doctype")
+        || prefix.starts_with("<html")
+        || prefix.starts_with("<head")
+        || prefix.starts_with("<body")
+}
+
 pub fn parse_remote_version_manifest(bytes: &[u8]) -> Result<String, String> {
+    if looks_like_html_payload(bytes, None) {
+        return Err("Unexpected HTML fallback payload for version.json".to_string());
+    }
+    let prefix_len = bytes.len().min(128);
+    let prefix = String::from_utf8_lossy(&bytes[..prefix_len])
+        .trim_start()
+        .to_ascii_lowercase();
+    if prefix.starts_with("<?xml") {
+        return Err("Unexpected XML payload for version.json".to_string());
+    }
+
     let val: serde_json::Value =
         serde_json::from_slice(bytes).map_err(|_| "Invalid version.json JSON payload".to_string())?;
+    if val.get("platforms").is_some() {
+        return Err("Rejected native app manifest passed to web version checker".to_string());
+    }
     let raw = val
         .get("version")
         .and_then(|v| v.as_str())
@@ -129,33 +166,47 @@ pub fn parse_remote_version_manifest(bytes: &[u8]) -> Result<String, String> {
 
 fn is_allowed_version_redirect(url: &Url) -> bool {
     url.scheme().eq_ignore_ascii_case("https")
+        && url.username().is_empty()
+        && url.password().is_none()
+        && matches!(url.port(), None | Some(443))
         && url
             .host_str()
             .map(|h| {
-                h.eq_ignore_ascii_case("raw.githubusercontent.com")
+                h.eq_ignore_ascii_case(TRUSTED_HOST)
+                    || h.eq_ignore_ascii_case("raw.githubusercontent.com")
                     || h.eq_ignore_ascii_case("github.com")
             })
             .unwrap_or(false)
 }
 
-pub fn fetch_version_manifest_live(agent: &ureq::Agent) -> Result<Vec<u8>, FetchError> {
-    let mut current = Url::parse(VERSION_MANIFEST_URL).map_err(|e| FetchError {
+fn fetch_single_version_url_once(
+    agent: &ureq::Agent,
+    initial_url: &str,
+) -> Result<(Option<String>, Vec<u8>), FetchError> {
+    let mut current = Url::parse(initial_url).map_err(|e| FetchError {
         message: format!("Invalid version.json URL: {e}"),
         is_network: false,
     })?;
 
-    for _ in 0..3 {
+    for _ in 0..4 {
+        if !is_allowed_version_redirect(&current) {
+            return Err(FetchError {
+                message: "Rejected untrusted host for version.json".to_string(),
+                is_network: false,
+            });
+        }
         let response = agent
             .get(current.as_str())
             .set("User-Agent", USER_AGENT)
             .set("Cache-Control", "no-cache")
+            .set("Pragma", "no-cache")
             .set("Accept", "application/json")
             .call();
 
         match response {
             Ok(resp) => {
                 let code = resp.status();
-                if matches!(code, 301 | 302 | 307 | 308) {
+                if matches!(code, 301 | 302 | 303 | 307 | 308) {
                     let loc = resp.header("Location").ok_or_else(|| FetchError {
                         message: "Redirect missing Location fetching version.json".to_string(),
                         is_network: false,
@@ -173,6 +224,13 @@ pub fn fetch_version_manifest_live(agent: &ureq::Agent) -> Result<Vec<u8>, Fetch
                     current = next;
                     continue;
                 }
+                if code != 200 {
+                    return Err(FetchError {
+                        message: format!("HTTP {code} fetching version.json"),
+                        is_network: false,
+                    });
+                }
+                let content_type = resp.header("Content-Type").map(ToString::to_string);
                 let mut reader = resp
                     .into_reader()
                     .take((MAX_VERSION_MANIFEST_BYTES + 1) as u64);
@@ -187,7 +245,7 @@ pub fn fetch_version_manifest_live(agent: &ureq::Agent) -> Result<Vec<u8>, Fetch
                         is_network: false,
                     });
                 }
-                return Ok(buf);
+                return Ok((content_type, buf));
             }
             Err(ureq::Error::Transport(t)) => {
                 return Err(FetchError {
@@ -210,6 +268,176 @@ pub fn fetch_version_manifest_live(agent: &ureq::Agent) -> Result<Vec<u8>, Fetch
     })
 }
 
+pub fn fetch_version_manifest_from_urls<F>(
+    urls: &[&str],
+    mut get_once: F,
+) -> Result<Vec<u8>, FetchError>
+where
+    F: FnMut(&str) -> Result<(Option<String>, Vec<u8>), FetchError>,
+{
+    let mut errors: Vec<String> = Vec::new();
+    let mut any_network = false;
+
+    for (idx, base_url) in urls.iter().enumerate() {
+        let mut attempt_err: Option<FetchError> = None;
+        for retry in 0..2 {
+            let busted = format!(
+                "{}{}?_nc_ts={}&_nc_n={}",
+                base_url.trim_end_matches('?'),
+                if base_url.contains('?') { "&" } else { "" },
+                epoch_millis(),
+                idx * 10 + retry
+            )
+            .replace("?&", "&");
+            match get_once(&busted) {
+                Ok((content_type, buf)) => {
+                    if looks_like_html_payload(&buf, content_type.as_deref()) {
+                        attempt_err = Some(FetchError {
+                            message: format!("HTML fallback returned by {base_url}"),
+                            is_network: false,
+                        });
+                        break;
+                    }
+                    match parse_remote_version_manifest(&buf) {
+                        Ok(_) => return Ok(buf),
+                        Err(reason) => {
+                            attempt_err = Some(FetchError {
+                                message: format!("Invalid version.json from {base_url}: {reason}"),
+                                is_network: false,
+                            });
+                            break;
+                        }
+                    }
+                }
+                Err(err) => {
+                    let should_retry = err.is_network && retry == 0;
+                    if err.is_network {
+                        any_network = true;
+                    }
+                    attempt_err = Some(err);
+                    if !should_retry {
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some(err) = attempt_err {
+            errors.push(format!("{base_url}: {}", err.message));
+        }
+    }
+
+    Err(FetchError {
+        message: if errors.is_empty() {
+            "Failed to fetch version.json".to_string()
+        } else {
+            errors.join(" | ")
+        },
+        is_network: any_network,
+    })
+}
+
+pub fn fetch_version_manifest_live(agent: &ureq::Agent) -> Result<Vec<u8>, FetchError> {
+    fetch_version_manifest_from_urls(VERSION_MANIFEST_URLS, |url| {
+        fetch_single_version_url_once(agent, url)
+    })
+}
+
+pub fn build_static_github_fallback_urls(asset_path: &str) -> Vec<String> {
+    if has_unsafe_segments(asset_path) {
+        return Vec::new();
+    }
+    let trimmed = asset_path.split('?').next().unwrap_or("").trim();
+    if trimmed.is_empty() || !trimmed.starts_with('/') {
+        return Vec::new();
+    }
+    match trimmed {
+        "/favicon.svg" | "/favicon-32x32.png" | "/apple-touch-icon.png" | "/k-avatar-512.png" => {
+            vec![format!("{GITHUB_WEB_RAW_BASE}/public{trimmed}")]
+        }
+        p if p.starts_with("/assets/avatars/") => {
+            vec![
+                format!("{GITHUB_WEB_RAW_BASE}/public{p}"),
+                format!("{GITHUB_WEB_RAW_BASE}/src{p}"),
+            ]
+        }
+        p if p.starts_with("/src/assets/") => {
+            vec![format!("{GITHUB_WEB_RAW_BASE}{p}")]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn fetch_asset_url_bytes(
+    agent: &ureq::Agent,
+    full_url: &str,
+    asset_path: &str,
+) -> Result<Vec<u8>, FetchError> {
+    let mut last_err: Option<FetchError> = None;
+    for retry in 0..2 {
+        let resp = match agent
+            .get(full_url)
+            .set("User-Agent", USER_AGENT)
+            .set("Cache-Control", "no-cache")
+            .call()
+        {
+            Ok(r) => r,
+            Err(ureq::Error::Transport(t)) => {
+                last_err = Some(FetchError {
+                    message: format!("Transport error fetching {asset_path}: {t}"),
+                    is_network: true,
+                });
+                if retry == 0 {
+                    continue;
+                }
+                break;
+            }
+            Err(ureq::Error::Status(code, _)) => {
+                return Err(FetchError {
+                    message: format!("HTTP {code} fetching {asset_path}"),
+                    is_network: false,
+                });
+            }
+        };
+
+        let content_type = resp.header("Content-Type").map(ToString::to_string);
+        let mut reader = resp.into_reader().take((MAX_ASSET_BYTES + 1) as u64);
+        let mut buf = Vec::new();
+        if let Err(e) = reader.read_to_end(&mut buf) {
+            last_err = Some(FetchError {
+                message: format!("Read error fetching {asset_path}: {e}"),
+                is_network: true,
+            });
+            if retry == 0 {
+                continue;
+            }
+            break;
+        }
+        if buf.len() > MAX_ASSET_BYTES {
+            return Err(FetchError {
+                message: format!("Asset exceeds size cap: {asset_path}"),
+                is_network: false,
+            });
+        }
+        if asset_path != "/" && asset_path != "/index.html" && looks_like_html_payload(&buf, content_type.as_deref()) {
+            return Err(FetchError {
+                message: format!("Unexpected HTML fallback payload for {asset_path}"),
+                is_network: false,
+            });
+        }
+        if let Err(reason) = validate_artifact(asset_path, &buf) {
+            return Err(FetchError {
+                message: reason,
+                is_network: false,
+            });
+        }
+        return Ok(buf);
+    }
+    Err(last_err.unwrap_or_else(|| FetchError {
+        message: format!("Failed fetching {asset_path}"),
+        is_network: true,
+    }))
+}
+
 pub fn prepare_on_launch<F>(cache_root: &Path, mut on_status: F) -> SyncOutcome
 where
     F: FnMut(SyncStatus),
@@ -230,7 +458,7 @@ where
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))
         .timeout_read(Duration::from_secs(15))
-        .redirects(0)
+        .redirects(2)
         .build();
 
     prepare_with_version_and_site_fetchers(
@@ -238,36 +466,18 @@ where
         &mut on_progress,
         Some(&|| fetch_version_manifest_live(&version_agent)),
         |asset_path| {
-            let full_url = format!("{TRUSTED_ORIGIN}{asset_path}");
-            let response = agent
-                .get(&full_url)
-                .set("User-Agent", USER_AGENT)
-                .set("Cache-Control", "no-cache")
-                .call()
-                .map_err(|err| match err {
-                    ureq::Error::Transport(t) => FetchError {
-                        message: format!("Transport error fetching {asset_path}: {t}"),
-                        is_network: true,
-                    },
-                    ureq::Error::Status(code, _) => FetchError {
-                        message: format!("HTTP {code} fetching {asset_path}"),
-                        is_network: false,
-                    },
-                })?;
-
-            let mut reader = response.into_reader().take((MAX_ASSET_BYTES + 1) as u64);
-            let mut buf = Vec::new();
-            reader.read_to_end(&mut buf).map_err(|e| FetchError {
-                message: format!("Read error fetching {asset_path}: {e}"),
-                is_network: true,
-            })?;
-            if buf.len() > MAX_ASSET_BYTES {
-                return Err(FetchError {
-                    message: format!("Asset exceeds size cap: {asset_path}"),
-                    is_network: false,
-                });
+            let primary_url = format!("{TRUSTED_ORIGIN}{asset_path}");
+            match fetch_asset_url_bytes(&agent, &primary_url, asset_path) {
+                Ok(buf) => Ok(buf),
+                Err(primary_err) => {
+                    for fallback_url in build_static_github_fallback_urls(asset_path) {
+                        if let Ok(buf) = fetch_asset_url_bytes(&agent, &fallback_url, asset_path) {
+                            return Ok(buf);
+                        }
+                    }
+                    Err(primary_err)
+                }
             }
-            Ok(buf)
         },
     )
 }
@@ -801,16 +1011,15 @@ fn validate_artifact(asset_path: &str, bytes: &[u8]) -> Result<(), String> {
         if !html.to_ascii_lowercase().contains("<script") {
             return Err("Remote index.html is missing JavaScript bundle entry".to_string());
         }
-    } else {
-        let lower = asset_path.to_ascii_lowercase();
-        if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".css") {
-            let prefix_len = bytes.len().min(256);
-            let prefix = String::from_utf8_lossy(&bytes[..prefix_len])
-                .trim_start()
-                .to_ascii_lowercase();
-            if prefix.starts_with("<!doctype html") || prefix.starts_with("<html") {
-                return Err(format!("Unexpected HTML fallback payload for {asset_path}"));
-            }
+    } else if has_static_ext(asset_path)
+        || asset_path.to_ascii_lowercase().ends_with(".mp3")
+        || asset_path.to_ascii_lowercase().ends_with(".wav")
+        || asset_path.to_ascii_lowercase().ends_with(".ogg")
+        || asset_path.to_ascii_lowercase().ends_with(".mp4")
+        || asset_path.to_ascii_lowercase().ends_with(".wasm")
+    {
+        if looks_like_html_payload(bytes, None) {
+            return Err(format!("Unexpected HTML fallback payload for {asset_path}"));
         }
     }
     Ok(())
@@ -1211,5 +1420,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn website_version_json_falls_back_to_github_on_html_or_error_and_rejects_native_manifest() {
+        assert!(parse_remote_version_manifest(b"<!doctype html><html><body>SPA</body></html>").is_err());
+        assert!(parse_remote_version_manifest(br#"{"platforms":{"windows":{"latestVersion":"2.8.0"}}}"#).is_err());
+
+        let mut requested = Vec::new();
+        let res = fetch_version_manifest_from_urls(VERSION_MANIFEST_URLS, |url| {
+            requested.push(url.to_string());
+            if url.starts_with(OFFICIAL_VERSION_MANIFEST_URL) {
+                Ok((Some("text/html; charset=utf-8".to_string()), b"<!doctype html><html></html>".to_vec()))
+            } else {
+                Ok((Some("application/json".to_string()), br#"{"version":"2.9.0"}"#.to_vec()))
+            }
+        })
+        .expect("fallback should succeed");
+        assert_eq!(parse_remote_version_manifest(&res).unwrap(), "2.9.0");
+        assert_eq!(requested.len(), 2);
+        assert!(requested[0].starts_with(OFFICIAL_VERSION_MANIFEST_URL));
+        assert!(requested[1].starts_with(VERSION_MANIFEST_URL));
+
+        let mut primary_only = Vec::new();
+        let ok_primary = fetch_version_manifest_from_urls(VERSION_MANIFEST_URLS, |url| {
+            primary_only.push(url.to_string());
+            Ok((Some("application/json".to_string()), br#"{"version":"2.9.1"}"#.to_vec()))
+        })
+        .expect("primary should succeed");
+        assert_eq!(parse_remote_version_manifest(&ok_primary).unwrap(), "2.9.1");
+        assert_eq!(primary_only.len(), 1);
+        assert!(primary_only[0].starts_with(OFFICIAL_VERSION_MANIFEST_URL));
+
+        assert!(!build_static_github_fallback_urls("/favicon.svg").is_empty());
+        assert!(build_static_github_fallback_urls("/assets/index-hash.js").is_empty());
+        assert!(validate_artifact("/favicon.png", b"<!doctype html><html></html>").is_err());
+        assert!(validate_artifact("/favicon.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").is_ok());
     }
 }

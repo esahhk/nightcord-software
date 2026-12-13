@@ -3,11 +3,23 @@ import os.log
 
 final class NightcordAppUpdater {
 
+    static let officialSiteHost = "nightcord.esahhk.xyz"
+    static let officialSiteOrigin = "https://nightcord.esahhk.xyz"
+    static let officialAppUpdateManifestURL = "https://nightcord.esahhk.xyz/app/update.json"
+    static let officialAppVersionManifestURL = "https://nightcord.esahhk.xyz/app/version.json"
+    static let officialAppCatalogURL = "https://nightcord.esahhk.xyz/app/releases/catalog.json"
     static let appUpdateManifestURL = "https://raw.githubusercontent.com/esahhk/nightcord-software/main/update.json"
-    private static let maxManifestBytes = 128 * 1024
+    static let manifestCandidateURLs = [
+        officialAppUpdateManifestURL,
+        officialAppVersionManifestURL,
+        officialAppCatalogURL,
+        appUpdateManifestURL,
+    ]
+    private static let maxManifestBytes = 512 * 1024
     private static let logger = OSLog(subsystem: "xyz.esahhk.nightcord", category: "AppUpdater")
 
-    private static let allowedGitHubHosts: Set<String> = [
+    private static let allowedUpdateHosts: Set<String> = [
+        "nightcord.esahhk.xyz",
         "raw.githubusercontent.com",
         "github.com",
         "objects.githubusercontent.com",
@@ -118,7 +130,25 @@ final class NightcordAppUpdater {
         if allowAppleStore && host == "apps.apple.com" {
             return true
         }
-        return allowedGitHubHosts.contains(host)
+        return allowedUpdateHosts.contains(host)
+    }
+
+    static func looksLikeHTMLPayload(_ data: Data, contentType: String? = nil) -> Bool {
+        if let ct = contentType?.lowercased(),
+           ct.contains("text/html") || ct.contains("application/xhtml+xml") {
+            return true
+        }
+        let prefix = data.prefix(256)
+        guard let head = String(data: prefix, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased() else {
+            return false
+        }
+        return head.hasPrefix("<!doctype")
+            || head.hasPrefix("<html")
+            || head.hasPrefix("<head")
+            || head.hasPrefix("<body")
+            || head.hasPrefix("<?xml")
     }
 
     private let session: URLSession
@@ -134,9 +164,28 @@ final class NightcordAppUpdater {
 
     func checkOnceOnLaunch(completion: @escaping (UpdateCheckResult) -> Void) {
         let currentVersion = Self.installedAppVersion()
+        attemptManifestFetch(at: 0, errors: [], currentVersion: currentVersion, completion: completion)
+    }
+
+    private func attemptManifestFetch(
+        at index: Int,
+        errors: [String],
+        currentVersion: String,
+        completion: @escaping (UpdateCheckResult) -> Void
+    ) {
+        guard index < Self.manifestCandidateURLs.count else {
+            let combined = errors.joined(separator: " | ")
+            os_log("APP_UPDATE_CHECK_FAILED: %{public}@", log: Self.logger, type: .error, combined)
+            completion(Self.continueResult(currentVersion: currentVersion, error: combined))
+            return
+        }
+
+        let base = Self.manifestCandidateURLs[index]
         let ts = Int64(Date().timeIntervalSince1970 * 1000.0)
-        guard let manifestURL = URL(string: "\(Self.appUpdateManifestURL)?_nc_ts=\(ts)") else {
-            completion(Self.continueResult(currentVersion: currentVersion, error: "Invalid update.json URL"))
+        guard let manifestURL = URL(string: "\(base)?_nc_ts=\(ts)&_nc_n=\(index)") else {
+            var nextErrors = errors
+            nextErrors.append("\(base): Invalid URL")
+            attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
             return
         }
 
@@ -144,12 +193,15 @@ final class NightcordAppUpdater {
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        request.setValue("no-cache", forHTTPHeaderField: "Pragma")
         request.setValue("NightcordIosUpdater/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
-        let task = session.dataTask(with: request) { data, response, error in
+        let task = session.dataTask(with: request) { [weak self] data, response, error in
+            guard let self else { return }
             if let error {
-                os_log("APP_UPDATE_CHECK_FAILED: %{public}@", log: Self.logger, type: .error, error.localizedDescription)
-                completion(Self.continueResult(currentVersion: currentVersion, error: error.localizedDescription))
+                var nextErrors = errors
+                nextErrors.append("\(base): \(error.localizedDescription)")
+                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
                 return
             }
             guard let httpResp = response as? HTTPURLResponse,
@@ -158,26 +210,85 @@ final class NightcordAppUpdater {
                   !data.isEmpty,
                   data.count <= Self.maxManifestBytes else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                os_log("APP_UPDATE_CHECK_FAILED: HTTP %d", log: Self.logger, type: .error, status)
-                completion(Self.continueResult(currentVersion: currentVersion, error: "HTTP \(status)"))
+                var nextErrors = errors
+                nextErrors.append("\(base): HTTP \(status)")
+                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
+                return
+            }
+            let contentType = httpResp.value(forHTTPHeaderField: "Content-Type")
+            if Self.looksLikeHTMLPayload(data, contentType: contentType) {
+                var nextErrors = errors
+                nextErrors.append("\(base): HTML fallback instead of JSON")
+                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
                 return
             }
 
             let evaluated = Self.evaluateManifestData(data, currentVersion: currentVersion)
-            if evaluated.status == .checkFailedContinue && !evaluated.errorMessage.isEmpty {
-                os_log("APP_UPDATE_INVALID_MANIFEST: %{public}@", log: Self.logger, type: .error, evaluated.errorMessage)
+            if evaluated.status == .checkFailedContinue {
+                var nextErrors = errors
+                nextErrors.append("\(base): \(evaluated.errorMessage)")
+                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
+                return
+            }
+
+            if index > 0 {
+                os_log(
+                    "APP_UPDATE_FALLBACK_USED: resolved via %{public}@ after %{public}@",
+                    log: Self.logger,
+                    type: .info,
+                    base,
+                    errors.joined(separator: " | ")
+                )
             }
             completion(evaluated)
         }
         task.resume()
     }
 
+    private static func extractManifestFromCatalog(_ root: [String: Any]) -> (manifest: [String: Any], officialPathURL: String?)? {
+        guard let releases = root["releases"] as? [[String: Any]], !releases.isEmpty else {
+            return nil
+        }
+        let latestTag = (root["latestVersion"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let selected = releases.first { rel in
+            !latestTag.isEmpty && (rel["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) == latestTag
+        } ?? releases[0]
+
+        guard let manifest = selected["manifest"] as? [String: Any] else {
+            return nil
+        }
+        var officialPathURL: String?
+        if let assets = selected["assets"] as? [[String: Any]] {
+            let matched = assets.first { ($0["platform"] as? String) == "ios" && ($0["isPrimary"] as? Bool) == true }
+                ?? assets.first { ($0["platform"] as? String) == "ios" }
+            if let path = (matched?["path"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               path.hasPrefix("/app/releases/"),
+               !path.contains("..") {
+                officialPathURL = "\(officialSiteOrigin)\(path)"
+            }
+        }
+        return (manifest, officialPathURL)
+    }
+
     static func evaluateManifestData(_ data: Data, currentVersion: String) -> UpdateCheckResult {
+        if looksLikeHTMLPayload(data) {
+            return continueResult(currentVersion: currentVersion, error: "Expected JSON manifest, received HTML fallback")
+        }
         guard let currentSemver = Semver.parse(currentVersion) else {
             return continueResult(currentVersion: currentVersion, error: "Invalid installed CFBundleShortVersionString")
         }
-        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let platforms = root["platforms"] as? [String: Any],
+        guard let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return continueResult(currentVersion: currentVersion, error: "Malformed update.json payload")
+        }
+
+        var manifestRoot = parsed
+        var catalogAssetURL: String?
+        if manifestRoot["platforms"] == nil, let catalog = extractManifestFromCatalog(manifestRoot) {
+            manifestRoot = catalog.manifest
+            catalogAssetURL = catalog.officialPathURL
+        }
+
+        guard let platforms = manifestRoot["platforms"] as? [String: Any],
               let ios = platforms["ios"] as? [String: Any] else {
             return continueResult(currentVersion: currentVersion, error: "Malformed update.json platforms.ios")
         }
@@ -215,6 +326,7 @@ final class NightcordAppUpdater {
 
         let candidateStrings = [
             ios["appStoreUrl"] as? String ?? "",
+            catalogAssetURL ?? "",
             ios["releaseUrl"] as? String ?? "",
             ios["downloadUrl"] as? String ?? "",
         ]

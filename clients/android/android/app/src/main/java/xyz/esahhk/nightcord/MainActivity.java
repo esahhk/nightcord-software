@@ -816,7 +816,7 @@ public class MainActivity extends BridgeActivity {
             errTv.setVisibility(View.GONE);
             progressBox.setVisibility(View.VISIBLE);
             progressBar.setIndeterminate(true);
-            progressStatusTv.setText("正在连接下载源并准备 APK 安装包…");
+            progressStatusTv.setText("正在优先连接官网下载源（异常时自动回退 GitHub）…");
 
             appUpdateExecutor.execute(() -> {
                 try {
@@ -849,6 +849,7 @@ public class MainActivity extends BridgeActivity {
                         if (isFinishing() || isDestroyed()) {
                             return;
                         }
+                        pendingInstallApkFile = apkFile;
                         progressBar.setIndeterminate(false);
                         progressBar.setProgress(100);
                         progressStatusTv.setText("SHA-256 校验通过，正在调起系统安装器…");
@@ -864,6 +865,7 @@ public class MainActivity extends BridgeActivity {
                         if (isFinishing() || isDestroyed()) {
                             return;
                         }
+                        pendingInstallApkFile = null;
                         progressBox.setVisibility(View.GONE);
                         errTv.setText("更新失败: " + (e.getMessage() != null ? e.getMessage() : "网络或校验异常"));
                         errTv.setVisibility(View.VISIBLE);
@@ -997,7 +999,7 @@ public class MainActivity extends BridgeActivity {
                     "启动资源检查发生异常",
                     "初始化或同步网页缓存时发生未预期异常: " + t.getMessage(),
                     t,
-                    NightcordWebCacheManager.VERSION_MANIFEST_URL,
+                    NightcordWebCacheManager.OFFICIAL_VERSION_MANIFEST_URL,
                     0,
                     "",
                     "",

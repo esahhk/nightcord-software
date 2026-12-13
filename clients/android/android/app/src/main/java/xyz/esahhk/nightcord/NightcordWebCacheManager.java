@@ -47,9 +47,14 @@ import org.json.JSONObject;
 public class NightcordWebCacheManager {
 
     public static final String TRUSTED_HOST = "nightcord.esahhk.xyz";
-    public static final String TRUSTED_ORIGIN = "https://" + TRUSTED_HOST;
+    public static final String TRUSTED_ORIGIN = "https://nightcord.esahhk.xyz";
+    public static final String OFFICIAL_VERSION_MANIFEST_URL = "https://nightcord.esahhk.xyz/version.json";
     public static final String VERSION_MANIFEST_URL =
         "https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json";
+    public static final String[] VERSION_MANIFEST_URLS = new String[] {
+        OFFICIAL_VERSION_MANIFEST_URL,
+        VERSION_MANIFEST_URL,
+    };
     public static final String BUILTIN_ASSET_ROOT = "nightcord-builtin";
     public static final String BUILTIN_DIST_ROOT = BUILTIN_ASSET_ROOT + "/dist";
     public static final String BUILTIN_META_PATH = BUILTIN_ASSET_ROOT + "/builtin-meta.json";
@@ -347,9 +352,9 @@ public class NightcordWebCacheManager {
                 NightcordDiagnostics.SEV_WARN,
                 "VersionUpdater",
                 "远端版本检测失败",
-                "获取或解析 GitHub version.json 失败: " + versionError.getMessage(),
+                "从官网及 GitHub 备用源获取或解析 version.json 失败: " + versionError.getMessage(),
                 versionError,
-                VERSION_MANIFEST_URL,
+                OFFICIAL_VERSION_MANIFEST_URL,
                 extractHttpStatus(versionError)
             );
             logRun(NightcordDiagnostics.SEV_WARN, "version_check", "检测失败: " + versionError.getMessage());
@@ -1074,8 +1079,13 @@ public class NightcordWebCacheManager {
     }
 
     public static String buildCacheBustedVersionUrl(long nowMillis, String nonce) {
+        return buildCacheBustedVersionUrl(VERSION_MANIFEST_URL, nowMillis, nonce);
+    }
+
+    public static String buildCacheBustedVersionUrl(String baseUrl, long nowMillis, String nonce) {
         String safeNonce = (nonce == null || nonce.isEmpty()) ? "0" : nonce;
-        return VERSION_MANIFEST_URL + "?_nc_ts=" + nowMillis + "&_nc_n=" + safeNonce;
+        String sep = baseUrl.contains("?") ? "&" : "?";
+        return baseUrl + sep + "_nc_ts=" + nowMillis + "&_nc_n=" + safeNonce;
     }
 
     private String fetchRemoteVersionManifest() throws IOException, JSONException {
@@ -1085,18 +1095,72 @@ public class NightcordWebCacheManager {
         headers.put("Pragma", "no-cache");
         headers.put("Accept", "application/json");
 
-        String nonce = Integer.toHexString(NONCE_RANDOM.nextInt());
-        String bustedUrl = buildCacheBustedVersionUrl(System.currentTimeMillis(), nonce);
-        byte[] bytes = transport.fetchUrlBytes(bustedUrl, headers, VERSION_CONNECT_TIMEOUT_MS, VERSION_READ_TIMEOUT_MS);
-        return parseRemoteVersionJson(bytes);
+        Exception lastException = null;
+        StringBuilder errSummary = new StringBuilder();
+
+        for (String baseUrl : VERSION_MANIFEST_URLS) {
+            for (int attempt = 0; attempt < 2; attempt++) {
+                String nonce = Integer.toHexString(NONCE_RANDOM.nextInt());
+                String bustedUrl = buildCacheBustedVersionUrl(baseUrl, System.currentTimeMillis(), nonce);
+                try {
+                    byte[] bytes = transport.fetchUrlBytes(
+                        bustedUrl,
+                        headers,
+                        VERSION_CONNECT_TIMEOUT_MS,
+                        VERSION_READ_TIMEOUT_MS
+                    );
+                    String parsed = parseRemoteVersionJson(bytes);
+                    if (errSummary.length() > 0) {
+                        logRun(
+                            NightcordDiagnostics.SEV_INFO,
+                            "version_check",
+                            "官网版本清单不可用，已自动回退至备用源 (" + baseUrl + "): " + errSummary
+                        );
+                    }
+                    return parsed;
+                } catch (Exception e) {
+                    lastException = e;
+                    if (errSummary.length() > 0) {
+                        errSummary.append(" | ");
+                    }
+                    errSummary.append(baseUrl).append(": ").append(e.getMessage());
+                    // Retry same URL only on transient socket timeout/network glitch, otherwise fall back immediately
+                    if (!(e instanceof SocketTimeoutException) || attempt >= 1) {
+                        break;
+                    }
+                }
+            }
+        }
+        if (lastException instanceof IOException) {
+            throw (IOException) lastException;
+        }
+        if (lastException instanceof JSONException) {
+            throw (JSONException) lastException;
+        }
+        throw new IOException("All version.json sources failed: " + errSummary);
     }
 
     public static String parseRemoteVersionJson(byte[] bytes) throws IOException, JSONException {
         if (bytes == null || bytes.length == 0) {
             throw new IOException("Empty version.json response");
         }
+        int prefixLen = Math.min(bytes.length, 256);
+        String prefix = new String(bytes, 0, prefixLen, StandardCharsets.UTF_8)
+            .trim()
+            .toLowerCase(Locale.US);
+        if (
+            prefix.startsWith("<!doctype") ||
+            prefix.startsWith("<html") ||
+            prefix.startsWith("<head") ||
+            prefix.startsWith("<?xml")
+        ) {
+            throw new IOException("Expected version.json JSON, received HTML fallback");
+        }
         String text = new String(bytes, StandardCharsets.UTF_8);
         JSONObject obj = new JSONObject(text);
+        if (obj.has("platforms")) {
+            throw new IOException("Rejected native update manifest when parsing web version.json");
+        }
         String ver = obj.optString("version", "").trim();
         if (ver.isEmpty() || ver.length() > 64 || hasUnsafeSegments(ver) || ver.contains("/")) {
             throw new IOException("Invalid version field in version.json");
@@ -1115,7 +1179,74 @@ public class NightcordWebCacheManager {
         headers.put("User-Agent", USER_AGENT);
         headers.put("Cache-Control", "no-cache, no-store");
         headers.put("Pragma", "no-cache");
-        return transport.fetchUrlBytes(TRUSTED_ORIGIN + assetPath, headers, CONNECT_TIMEOUT_MS, READ_TIMEOUT_MS);
+
+        IOException primaryErr = null;
+        for (int attempt = 0; attempt < 2; attempt++) {
+            try {
+                byte[] body = transport.fetchUrlBytes(
+                    TRUSTED_ORIGIN + assetPath,
+                    headers,
+                    CONNECT_TIMEOUT_MS,
+                    READ_TIMEOUT_MS
+                );
+                validateArtifact(assetPath, body);
+                return body;
+            } catch (IOException e) {
+                primaryErr = e;
+                if (!(e instanceof SocketTimeoutException) || attempt >= 1) {
+                    break;
+                }
+            }
+        }
+
+        String githubFallbackUrl = buildStaticGithubAssetFallbackUrl(assetPath);
+        if (githubFallbackUrl != null) {
+            try {
+                byte[] fallbackBody = transport.fetchUrlBytes(
+                    githubFallbackUrl,
+                    headers,
+                    CONNECT_TIMEOUT_MS,
+                    READ_TIMEOUT_MS
+                );
+                validateArtifact(assetPath, fallbackBody);
+                logRun(
+                    NightcordDiagnostics.SEV_INFO,
+                    "asset_fallback",
+                    "静态资源从 GitHub 备用源恢复: " + assetPath
+                );
+                return fallbackBody;
+            } catch (IOException fallbackErr) {
+                throw new IOException(
+                    "官网与 GitHub 备用源获取资源均失败 (" + assetPath + "): " + primaryErr.getMessage() + " | " + fallbackErr.getMessage(),
+                    primaryErr
+                );
+            }
+        }
+        throw primaryErr != null ? primaryErr : new IOException("Failed to fetch " + assetPath);
+    }
+
+    private static String buildStaticGithubAssetFallbackUrl(String assetPath) {
+        if (assetPath == null || assetPath.isEmpty()) {
+            return null;
+        }
+        String fileName = assetPath.substring(assetPath.lastIndexOf('/') + 1);
+        // Never attempt GitHub raw fallback for Vite hashed build bundles.
+        if (assetPath.startsWith("/assets/") && fileName.matches(".+-[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9]+$")) {
+            return null;
+        }
+        if (assetPath.startsWith("/src/assets/")) {
+            return "https://raw.githubusercontent.com/esahhk/nightcord_fan/main" + assetPath;
+        }
+        if (
+            "/favicon.svg".equals(assetPath) ||
+            "/favicon-32x32.png".equals(assetPath) ||
+            "/apple-touch-icon.png".equals(assetPath) ||
+            "/k-avatar-512.png".equals(assetPath) ||
+            assetPath.startsWith("/assets/avatars/")
+        ) {
+            return "https://raw.githubusercontent.com/esahhk/nightcord_fan/main/public" + assetPath;
+        }
+        return null;
     }
 
     public static void validateArtifact(String assetPath, byte[] bytes) throws IOException {
@@ -1132,10 +1263,10 @@ public class NightcordWebCacheManager {
             }
         } else {
             String lower = assetPath.toLowerCase(Locale.US);
-            if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".css")) {
+            if (STATIC_EXT_PATTERN.matcher(lower).find()) {
                 int prefixLen = Math.min(bytes.length, 256);
                 String prefix = new String(bytes, 0, prefixLen, StandardCharsets.UTF_8).trim().toLowerCase(Locale.US);
-                if (prefix.startsWith("<!doctype html") || prefix.startsWith("<html")) {
+                if (prefix.startsWith("<!doctype html") || prefix.startsWith("<html") || prefix.startsWith("<head")) {
                     throw new IOException("Unexpected HTML payload for " + assetPath);
                 }
             }
@@ -1789,6 +1920,12 @@ public class NightcordWebCacheManager {
                     }
                     if (code != HttpURLConnection.HTTP_OK) {
                         throw new IOException("HTTP " + code + " fetching " + currentUrl);
+                    }
+                    String ct = conn.getContentType();
+                    String pathLower = currentUrl.getPath() != null ? currentUrl.getPath().toLowerCase(Locale.US) : "";
+                    boolean expectsNonHtml = pathLower.endsWith(".json") || STATIC_EXT_PATTERN.matcher(pathLower).find();
+                    if (expectsNonHtml && ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                        throw new IOException("Unexpected text/html Content-Type fetching " + currentUrl);
                     }
                     InputStream raw = conn.getInputStream();
                     if ("gzip".equalsIgnoreCase(conn.getContentEncoding()) && !(raw instanceof GZIPInputStream)) {

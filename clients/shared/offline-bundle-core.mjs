@@ -3,9 +3,15 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 
 export const TRUSTED_HOST = 'nightcord.esahhk.xyz';
-export const TRUSTED_ORIGIN = `https://${TRUSTED_HOST}`;
-export const VERSION_MANIFEST_URL =
+export const TRUSTED_ORIGIN = 'https://nightcord.esahhk.xyz';
+export const OFFICIAL_VERSION_MANIFEST_URL = 'https://nightcord.esahhk.xyz/version.json';
+export const GITHUB_VERSION_MANIFEST_URL =
   'https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json';
+export const VERSION_MANIFEST_URL = GITHUB_VERSION_MANIFEST_URL;
+export const VERSION_MANIFEST_URLS = Object.freeze([
+  OFFICIAL_VERSION_MANIFEST_URL,
+  GITHUB_VERSION_MANIFEST_URL,
+]);
 
 export const CORE_NIGHTCORD_PATHS = [
   '/favicon.svg',
@@ -26,7 +32,28 @@ export function buildCacheBustedUrl(baseUrl, now = Date.now(), nonce = Math.rand
   return url.toString();
 }
 
-export function parseRemoteVersionManifest(rawPayload) {
+export function looksLikeHtmlPayload(rawPayload, contentType = '') {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.includes('text/html') || ct.includes('application/xhtml+xml')) {
+    return true;
+  }
+  const head = Buffer.isBuffer(rawPayload)
+    ? rawPayload.subarray(0, 256).toString('utf8')
+    : String(rawPayload || '').slice(0, 256);
+  const trimmed = head.trimStart().toLowerCase();
+  return (
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<head') ||
+    trimmed.startsWith('<body') ||
+    trimmed.startsWith('<?xml')
+  );
+}
+
+export function parseRemoteVersionManifest(rawPayload, contentType = '') {
+  if (looksLikeHtmlPayload(rawPayload, contentType)) {
+    throw new Error('Expected version.json JSON, received HTML fallback');
+  }
   const text = Buffer.isBuffer(rawPayload)
     ? rawPayload.toString('utf8')
     : typeof rawPayload === 'string'
@@ -37,6 +64,9 @@ export function parseRemoteVersionManifest(rawPayload) {
     parsed = JSON.parse(text);
   } catch {
     throw new Error('Invalid remote version.json payload');
+  }
+  if (parsed && typeof parsed === 'object' && parsed.platforms && typeof parsed.platforms === 'object') {
+    throw new Error('Native update manifest rejected when parsing web version.json');
   }
   const version = typeof parsed?.version === 'string' ? parsed.version.trim() : '';
   if (
@@ -49,6 +79,73 @@ export function parseRemoteVersionManifest(rawPayload) {
     throw new Error(`Invalid version field in version.json: "${version}"`);
   }
   return version;
+}
+
+export async function fetchRemoteVersionManifestWithFallback({
+  fetchImpl = globalThis.fetch,
+  urls = VERSION_MANIFEST_URLS,
+  now = Date.now(),
+  nonce = Math.random().toString(36).slice(2, 8),
+} = {}) {
+  const errors = [];
+  let sawOffline = false;
+  for (const baseUrl of urls) {
+    const busted = buildCacheBustedUrl(baseUrl, now, nonce);
+    try {
+      const response = await fetchImpl(busted, {
+        headers: {
+          Accept: 'application/json',
+          'Cache-Control': 'no-cache, no-store, max-age=0',
+        },
+      });
+      if (!response || !response.ok) {
+        throw new Error(`HTTP ${response ? response.status : 0}`);
+      }
+      const ct = typeof response.headers?.get === 'function' ? response.headers.get('content-type') || '' : '';
+      const text = await response.text();
+      const version = parseRemoteVersionManifest(text, ct);
+      return {
+        version,
+        sourceUrl: baseUrl,
+        fallbackUsed: errors.length > 0,
+        attemptErrors: errors,
+      };
+    } catch (err) {
+      if (err?.isOffline) {
+        sawOffline = true;
+      }
+      errors.push(`${baseUrl}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+  const finalErr = new Error(`All web version.json sources failed: ${errors.join(' | ')}`);
+  if (sawOffline) {
+    finalErr.isOffline = true;
+  }
+  throw finalErr;
+}
+
+export function buildWebAssetFallbackUrls(assetPath) {
+  const normalized = normalizeSameOriginPath(assetPath);
+  if (!normalized || normalized === '/' || normalized === '/index.html') {
+    return normalized ? [`${TRUSTED_ORIGIN}${normalized === '/index.html' ? '/' : normalized}`] : [];
+  }
+  const urls = [`${TRUSTED_ORIGIN}${normalized}`];
+  // Static unhashed public or /src/assets files in esahhk/nightcord_fan can safely fall back to GitHub raw.
+  const isHashedViteAsset = /^\/assets\/[^/]+-[A-Za-z0-9_-]{6,}\./.test(normalized);
+  if (!isHashedViteAsset) {
+    if (normalized.startsWith('/src/assets/')) {
+      urls.push(`https://raw.githubusercontent.com/esahhk/nightcord_fan/main${normalized}`);
+    } else if (
+      normalized === '/favicon.svg' ||
+      normalized === '/favicon-32x32.png' ||
+      normalized === '/apple-touch-icon.png' ||
+      normalized === '/k-avatar-512.png' ||
+      normalized.startsWith('/assets/avatars/')
+    ) {
+      urls.push(`https://raw.githubusercontent.com/esahhk/nightcord_fan/main/public${normalized}`);
+    }
+  }
+  return urls;
 }
 
 export function sha256Hex(buffer) {
@@ -191,10 +288,10 @@ export function validateBundleArtifact(assetPath, buffer) {
     if (!/<script\b/i.test(html)) {
       throw new Error('Remote index.html is missing JavaScript bundle entry');
     }
-  } else if (/\.(?:js|mjs|css)$/i.test(assetPath)) {
+  } else if (/\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|wasm|mp3|wav|ogg|mp4|webm)$/i.test(assetPath)) {
     const head = buffer.subarray(0, 256).toString('utf8').trimStart().toLowerCase();
     if (head.startsWith('<!doctype html') || head.startsWith('<html')) {
-      throw new Error(`Expected script/style asset for ${assetPath}, received HTML fallback`);
+      throw new Error(`Expected static asset for ${assetPath}, received HTML fallback`);
     }
   }
 }

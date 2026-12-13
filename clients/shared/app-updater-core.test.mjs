@@ -6,11 +6,16 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   APP_UPDATE_MANIFEST_URL,
+  OFFICIAL_APP_CATALOG_URL,
+  OFFICIAL_APP_UPDATE_MANIFEST_URL,
+  OFFICIAL_APP_VERSION_MANIFEST_URL,
   checkAppUpdateOnLaunch,
   compareSemver,
+  downloadAndVerifyInstallerWithFallback,
   evaluateAppUpdate,
   isTrustedAppUpdateUrl,
   parseAppUpdateManifest,
+  parseSemver,
   runDecoupledStartupChecks,
   verifyDownloadedInstallerBytes,
 } from './app-updater-core.mjs';
@@ -292,7 +297,141 @@ test('Root update.json is well-formed and strictly points to esahhk/nightcord-so
   assert.equal(rootRaw.includes('nightcord_fan'), false);
   for (const p of ['android', 'windows', 'ios', 'linux']) {
     const entry = parseAppUpdateManifest(rootRaw, p);
-    assert.equal(entry.latestVersion, '2.7.0');
+    assert.ok(parseSemver(entry.latestVersion), `Invalid semver for ${p}: ${entry.latestVersion}`);
     assert.ok(entry.downloadUrl.startsWith('https://github.com/esahhk/nightcord-software/'));
+    if (p !== 'ios') {
+      assert.ok(entry.downloadUrls[0].startsWith('https://nightcord.esahhk.xyz/app/releases/'));
+      assert.ok(entry.downloadUrls.includes(entry.downloadUrl));
+    }
   }
+});
+
+test('App manifest checks official website (/app/update.json -> /app/version.json -> catalog.json) before GitHub update.json', async () => {
+  const sha = 'd'.repeat(64);
+  const visited = [];
+  const res = await checkAppUpdateOnLaunch({
+    platform: 'android',
+    currentVersion: '2.7.0',
+    nowMs: 555,
+    fetchImpl: async (url) => {
+      const s = String(url);
+      visited.push(s);
+      if (s.startsWith(OFFICIAL_APP_UPDATE_MANIFEST_URL)) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/html; charset=utf-8' },
+          text: async () => '<!doctype html><html><body>SPA fallback</body></html>',
+        };
+      }
+      if (s.startsWith(OFFICIAL_APP_VERSION_MANIFEST_URL)) {
+        return { ok: false, status: 502, text: async () => 'bad gateway' };
+      }
+      if (s.startsWith(OFFICIAL_APP_CATALOG_URL)) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/json' },
+          text: async () =>
+            JSON.stringify({
+              schemaVersion: 1,
+              latestVersion: '2.8.2',
+              releases: [
+                {
+                  version: '2.8.2',
+                  manifest: {
+                    schemaVersion: 1,
+                    platforms: {
+                      android: {
+                        latestVersion: '2.8.2',
+                        minimumVersion: '2.7.0',
+                        forceUpdate: false,
+                        changelog: 'Catalog release',
+                        releaseUrl: 'https://github.com/esahhk/nightcord-software/releases/tag/v2.8.2',
+                        downloadUrl:
+                          'https://github.com/esahhk/nightcord-software/releases/download/v2.8.2/Nightcord-v2.8.2-android-release.apk',
+                        sha256: sha,
+                        size: 4096,
+                        fileName: 'Nightcord-v2.8.2-android-release.apk',
+                      },
+                    },
+                  },
+                  assets: [
+                    {
+                      name: 'Nightcord-v2.8.2-android-release.apk',
+                      path: '/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
+                      platform: 'android',
+                      isPrimary: true,
+                    },
+                  ],
+                },
+              ],
+            }),
+        };
+      }
+      throw new Error(`Should not hit GitHub when catalog succeeds: ${s}`);
+    },
+  });
+
+  assert.equal(res.status, 'optional_update');
+  assert.equal(res.latestVersion, '2.8.2');
+  assert.equal(res.sourceUrl, OFFICIAL_APP_CATALOG_URL);
+  assert.equal(visited.length, 3);
+  assert.ok(visited[0].startsWith(OFFICIAL_APP_UPDATE_MANIFEST_URL));
+  assert.ok(visited[1].startsWith(OFFICIAL_APP_VERSION_MANIFEST_URL));
+  assert.ok(visited[2].startsWith(OFFICIAL_APP_CATALOG_URL));
+  assert.equal(
+    res.downloadUrls[0],
+    'https://nightcord.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
+  );
+  assert.equal(
+    res.downloadUrls[1],
+    'https://github.com/esahhk/nightcord-software/releases/download/v2.8.2/Nightcord-v2.8.2-android-release.apk',
+  );
+});
+
+test('Installer download tries official website first and falls back to GitHub on HTML or SHA-256 mismatch', async () => {
+  const validBytes = Buffer.from('REAL-APK-BINARY-PAYLOAD');
+  const validSha = crypto.createHash('sha256').update(validBytes).digest('hex');
+  const officialUrl = 'https://nightcord.esahhk.xyz/app/releases/2.8.3/Nightcord-v2.8.3-android-release.apk';
+  const githubUrl =
+    'https://github.com/esahhk/nightcord-software/releases/download/v2.8.3/Nightcord-v2.8.3-android-release.apk';
+
+  const attempts = [];
+  const diag = [];
+  const result = await downloadAndVerifyInstallerWithFallback({
+    update: {
+      sha256: validSha,
+      downloadUrls: [officialUrl, githubUrl],
+    },
+    onDiagnosticError: (ev) => diag.push(ev),
+    fetchImpl: async (url) => {
+      attempts.push(url);
+      if (url === officialUrl) {
+        const corrupted = Buffer.from('corrupt-official-mirror-bytes');
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/vnd.android.package-archive' },
+          arrayBuffer: async () => corrupted,
+        };
+      }
+      if (url === githubUrl) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'application/octet-stream' },
+          arrayBuffer: async () => validBytes,
+        };
+      }
+      throw new Error(`Unexpected URL ${url}`);
+    },
+  });
+
+  assert.deepEqual(attempts, [officialUrl, githubUrl]);
+  assert.equal(result.sourceUrl, githubUrl);
+  assert.equal(result.fallbackUsed, true);
+  assert.equal(result.sha256, validSha);
+  assert.equal(diag[0].type, 'APP_UPDATE_SHA256_MISMATCH');
+  assert.equal(isTrustedAppUpdateUrl(officialUrl), true);
 });

@@ -5,13 +5,17 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   CORE_NIGHTCORD_PATHS,
+  OFFICIAL_VERSION_MANIFEST_URL,
   VERSION_MANIFEST_URL,
   VersionedBundleStore,
+  buildWebAssetFallbackUrls,
   extractAssetsFromCode,
   extractAssetsFromHtml,
+  fetchRemoteVersionManifestWithFallback,
   normalizeSameOriginPath,
   parseRemoteVersionManifest,
   safeResolveInVersionDir,
+  validateBundleArtifact,
 } from './offline-bundle-core.mjs';
 
 function makeMockSite({ jsName = '/assets/index-111.js', cssName = '/assets/index-111.css', failPath = null, corruptPath = null, onRequest = null } = {}) {
@@ -63,13 +67,79 @@ test('normalizeSameOriginPath enforces strict nightcord origin and excludes /api
   assert.equal(normalizeSameOriginPath('javascript:alert(1)'), null);
 });
 
-test('parseRemoteVersionManifest validates GitHub version.json strictly', () => {
+test('parseRemoteVersionManifest validates web version.json and rejects HTML/native manifests', () => {
+  assert.equal(OFFICIAL_VERSION_MANIFEST_URL, 'https://nightcord.esahhk.xyz/version.json');
   assert.equal(VERSION_MANIFEST_URL, 'https://raw.githubusercontent.com/esahhk/nightcord_fan/main/version.json');
   assert.equal(parseRemoteVersionManifest(Buffer.from('{"version":"2.7.1"}')), '2.7.1');
   assert.equal(parseRemoteVersionManifest('{"version":" 2.8.0-beta.1 "}'), '2.8.0-beta.1');
   assert.throws(() => parseRemoteVersionManifest('{"version":""}'));
   assert.throws(() => parseRemoteVersionManifest('{"version":"../2.7.1"}'));
   assert.throws(() => parseRemoteVersionManifest('<html>not json</html>'));
+  assert.throws(() => parseRemoteVersionManifest('{"platforms":{"android":{"latestVersion":"2.8.0"}},"version":"2.8.0"}'));
+});
+
+test('fetchRemoteVersionManifestWithFallback prefers official website and falls back to GitHub on HTML/HTTP error', async () => {
+  const okCalls = [];
+  const primaryRes = await fetchRemoteVersionManifestWithFallback({
+    now: 100,
+    nonce: 'abc',
+    fetchImpl: async (url) => {
+      okCalls.push(url);
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        text: async () => '{"version":"2.9.0"}',
+      };
+    },
+  });
+  assert.equal(primaryRes.version, '2.9.0');
+  assert.equal(primaryRes.sourceUrl, OFFICIAL_VERSION_MANIFEST_URL);
+  assert.equal(primaryRes.fallbackUsed, false);
+  assert.equal(okCalls.length, 1);
+
+  const fallbackCalls = [];
+  const fallbackRes = await fetchRemoteVersionManifestWithFallback({
+    now: 200,
+    nonce: 'def',
+    fetchImpl: async (url) => {
+      fallbackCalls.push(url);
+      if (url.startsWith(OFFICIAL_VERSION_MANIFEST_URL)) {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => 'text/html; charset=utf-8' },
+          text: async () => '<!doctype html><html><body>SPA</body></html>',
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        text: async () => '{"version":"2.9.1"}',
+      };
+    },
+  });
+  assert.equal(fallbackRes.version, '2.9.1');
+  assert.equal(fallbackRes.sourceUrl, VERSION_MANIFEST_URL);
+  assert.equal(fallbackRes.fallbackUsed, true);
+  assert.equal(fallbackCalls.length, 2);
+});
+
+test('buildWebAssetFallbackUrls & validateBundleArtifact protect static assets against HTML fallback', () => {
+  assert.deepEqual(buildWebAssetFallbackUrls('/favicon.svg'), [
+    'https://nightcord.esahhk.xyz/favicon.svg',
+    'https://raw.githubusercontent.com/esahhk/nightcord_fan/main/public/favicon.svg',
+  ]);
+  assert.deepEqual(buildWebAssetFallbackUrls('/assets/index-Ab12Cd34.js'), [
+    'https://nightcord.esahhk.xyz/assets/index-Ab12Cd34.js',
+  ]);
+  assert.throws(() =>
+    validateBundleArtifact('/favicon-32x32.png', Buffer.from('<!doctype html><html><body>404</body></html>')),
+  );
+  assert.doesNotThrow(() =>
+    validateBundleArtifact('/favicon.svg', Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"></svg>')),
+  );
 });
 
 test('extractAssetsFromHtml & extractAssetsFromCode discover script, css, and avatar assets', () => {

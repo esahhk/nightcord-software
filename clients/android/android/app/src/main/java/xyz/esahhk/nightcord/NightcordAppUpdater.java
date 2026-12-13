@@ -14,24 +14,44 @@ import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URI;
 import java.net.URL;
+import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
+import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
 public class NightcordAppUpdater {
 
+    public static final String OFFICIAL_SITE_HOST = "nightcord.esahhk.xyz";
+    public static final String OFFICIAL_SITE_ORIGIN = "https://nightcord.esahhk.xyz";
+    public static final String OFFICIAL_APP_UPDATE_MANIFEST_URL =
+        "https://nightcord.esahhk.xyz/app/update.json";
+    public static final String OFFICIAL_APP_VERSION_MANIFEST_URL =
+        "https://nightcord.esahhk.xyz/app/version.json";
+    public static final String OFFICIAL_APP_CATALOG_URL =
+        "https://nightcord.esahhk.xyz/app/releases/catalog.json";
     public static final String APP_UPDATE_MANIFEST_URL =
         "https://raw.githubusercontent.com/esahhk/nightcord-software/main/update.json";
+    public static final List<String> DEFAULT_MANIFEST_URLS = Collections.unmodifiableList(
+        Arrays.asList(
+            OFFICIAL_APP_UPDATE_MANIFEST_URL,
+            OFFICIAL_APP_VERSION_MANIFEST_URL,
+            OFFICIAL_APP_CATALOG_URL,
+            APP_UPDATE_MANIFEST_URL
+        )
+    );
 
-    private static final int MAX_MANIFEST_BYTES = 128 * 1024;
+    private static final int MAX_MANIFEST_BYTES = 512 * 1024;
     private static final long MAX_APK_BYTES = 256L * 1024L * 1024L;
     private static final int MAX_REDIRECTS = 6;
     private static final int CONNECT_TIMEOUT_MS = 5000;
@@ -61,10 +81,12 @@ public class NightcordAppUpdater {
         public final String minimumVersion;
         public final String changelog;
         public final String downloadUrl;
+        public final List<String> downloadUrls;
         public final String releaseUrl;
         public final String sha256;
         public final String fileName;
         public final long expectedSize;
+        public final String sourceUrl;
         public final String errorMessage;
 
         UpdateCheckResult(
@@ -83,6 +105,46 @@ public class NightcordAppUpdater {
             long expectedSize,
             String errorMessage
         ) {
+            this(
+                status,
+                updateAvailable,
+                mandatory,
+                canContinueStartup,
+                currentVersion,
+                latestVersion,
+                minimumVersion,
+                changelog,
+                downloadUrl,
+                downloadUrl != null && !downloadUrl.isEmpty()
+                    ? Collections.singletonList(downloadUrl)
+                    : Collections.emptyList(),
+                releaseUrl,
+                sha256,
+                fileName,
+                expectedSize,
+                "",
+                errorMessage
+            );
+        }
+
+        UpdateCheckResult(
+            Status status,
+            boolean updateAvailable,
+            boolean mandatory,
+            boolean canContinueStartup,
+            String currentVersion,
+            String latestVersion,
+            String minimumVersion,
+            String changelog,
+            String downloadUrl,
+            List<String> downloadUrls,
+            String releaseUrl,
+            String sha256,
+            String fileName,
+            long expectedSize,
+            String sourceUrl,
+            String errorMessage
+        ) {
             this.status = status;
             this.updateAvailable = updateAvailable;
             this.mandatory = mandatory;
@@ -92,10 +154,14 @@ public class NightcordAppUpdater {
             this.minimumVersion = minimumVersion;
             this.changelog = changelog;
             this.downloadUrl = downloadUrl;
+            this.downloadUrls = downloadUrls != null
+                ? Collections.unmodifiableList(new ArrayList<>(downloadUrls))
+                : Collections.emptyList();
             this.releaseUrl = releaseUrl;
             this.sha256 = sha256;
             this.fileName = fileName;
             this.expectedSize = expectedSize;
+            this.sourceUrl = sourceUrl != null ? sourceUrl : "";
             this.errorMessage = errorMessage;
         }
     }
@@ -219,15 +285,17 @@ public class NightcordAppUpdater {
 
     private final File updatesDir;
     private final String installedVersion;
-    private final String manifestUrl;
+    private final List<String> manifestUrls;
     private final NightcordDiagnostics diagnostics;
     private final Transport transport;
+    private final AtomicBoolean downloadInFlight = new AtomicBoolean(false);
+    private volatile UpdateCheckResult cachedLaunchCheckResult;
 
     public NightcordAppUpdater(Context context, NightcordDiagnostics diagnostics) {
         this(
             new File(context.getCacheDir(), "updates"),
             resolveInstalledAppVersion(context),
-            APP_UPDATE_MANIFEST_URL,
+            DEFAULT_MANIFEST_URLS,
             diagnostics,
             new DefaultHttpTransport(resolveInstalledAppVersion(context))
         );
@@ -240,9 +308,35 @@ public class NightcordAppUpdater {
         NightcordDiagnostics diagnostics,
         Transport transport
     ) {
+        this(
+            updatesDir,
+            installedVersion,
+            manifestUrl != null && !manifestUrl.trim().isEmpty()
+                ? Collections.singletonList(manifestUrl.trim())
+                : DEFAULT_MANIFEST_URLS,
+            diagnostics,
+            transport
+        );
+    }
+
+    public NightcordAppUpdater(
+        File updatesDir,
+        String installedVersion,
+        List<String> manifestUrls,
+        NightcordDiagnostics diagnostics,
+        Transport transport
+    ) {
         this.updatesDir = updatesDir;
         this.installedVersion = installedVersion != null ? installedVersion.trim() : "2.7.0";
-        this.manifestUrl = manifestUrl != null ? manifestUrl.trim() : APP_UPDATE_MANIFEST_URL;
+        List<String> urls = new ArrayList<>();
+        if (manifestUrls != null) {
+            for (String u : manifestUrls) {
+                if (u != null && !u.trim().isEmpty()) {
+                    urls.add(u.trim());
+                }
+            }
+        }
+        this.manifestUrls = urls.isEmpty() ? DEFAULT_MANIFEST_URLS : Collections.unmodifiableList(urls);
         this.diagnostics = diagnostics;
         this.transport = transport;
     }
@@ -288,7 +382,8 @@ public class NightcordAppUpdater {
                 return false;
             }
             String lower = host.toLowerCase(Locale.US);
-            return "raw.githubusercontent.com".equals(lower)
+            return OFFICIAL_SITE_HOST.equals(lower)
+                || "raw.githubusercontent.com".equals(lower)
                 || "github.com".equals(lower)
                 || "objects.githubusercontent.com".equals(lower)
                 || "release-assets.githubusercontent.com".equals(lower)
@@ -300,6 +395,42 @@ public class NightcordAppUpdater {
 
     public static boolean isValidSha256Hex(String raw) {
         return raw != null && SHA256_PATTERN.matcher(raw.trim()).matches();
+    }
+
+    public static boolean looksLikeHtmlPayload(byte[] bytes) {
+        if (bytes == null || bytes.length == 0) {
+            return false;
+        }
+        int len = Math.min(bytes.length, 256);
+        String head = new String(bytes, 0, len, StandardCharsets.UTF_8).trim().toLowerCase(Locale.US);
+        return head.startsWith("<!doctype")
+            || head.startsWith("<html")
+            || head.startsWith("<head")
+            || head.startsWith("<body")
+            || head.startsWith("<?xml");
+    }
+
+    public static String buildOfficialReleaseUrl(String version, String fileName) {
+        if (version == null || fileName == null) {
+            return "";
+        }
+        String cleanVer = version.trim();
+        if (cleanVer.startsWith("v") || cleanVer.startsWith("V")) {
+            cleanVer = cleanVer.substring(1);
+        }
+        String safeFile = sanitizeApkFilename(fileName, "");
+        if (cleanVer.isEmpty() || safeFile.isEmpty() || cleanVer.contains("..")) {
+            return "";
+        }
+        try {
+            return OFFICIAL_SITE_ORIGIN
+                + "/app/releases/"
+                + URLEncoder.encode(cleanVer, "UTF-8").replace("+", "%20")
+                + "/"
+                + URLEncoder.encode(safeFile, "UTF-8").replace("+", "%20");
+        } catch (Exception e) {
+            return OFFICIAL_SITE_ORIGIN + "/app/releases/" + cleanVer + "/" + safeFile;
+        }
     }
 
     public static String sanitizeApkFilename(String raw, String fallback) {
@@ -319,58 +450,116 @@ public class NightcordAppUpdater {
         return cleaned;
     }
 
-    public UpdateCheckResult checkOnceOnLaunch() {
-        String checkedUrl = buildCacheBustedManifestUrl(manifestUrl, System.currentTimeMillis());
-        byte[] rawBytes;
-        try {
-            rawBytes = transport.fetchManifestBytes(checkedUrl);
-        } catch (Exception e) {
-            recordDiag(
-                "APP_UPDATE_CHECK_FAILED",
-                NightcordDiagnostics.SEV_WARN,
-                "检查原生 App 更新失败",
-                e.getMessage(),
-                e,
-                checkedUrl
-            );
-            return continueResult(e.getMessage());
+    public synchronized UpdateCheckResult checkOnceOnLaunch() {
+        if (cachedLaunchCheckResult != null) {
+            return cachedLaunchCheckResult;
+        }
+        List<String> attemptErrors = new ArrayList<>();
+        for (String candidateUrl : manifestUrls) {
+            String checkedUrl = buildCacheBustedManifestUrl(candidateUrl, System.currentTimeMillis());
+            try {
+                byte[] rawBytes = transport.fetchManifestBytes(checkedUrl);
+                if (rawBytes == null || rawBytes.length == 0 || rawBytes.length > MAX_MANIFEST_BYTES) {
+                    throw new IOException("更新清单响应大小无效 (" + candidateUrl + ")");
+                }
+                if (looksLikeHtmlPayload(rawBytes)) {
+                    throw new IOException("收到网页 HTML 回退内容，跳过非 JSON 源: " + candidateUrl);
+                }
+                UpdateCheckResult evaluated = evaluateManifestJson(
+                    new String(rawBytes, StandardCharsets.UTF_8),
+                    installedVersion,
+                    candidateUrl
+                );
+                if (!attemptErrors.isEmpty()) {
+                    recordDiag(
+                        "APP_UPDATE_SOURCE_FALLBACK",
+                        NightcordDiagnostics.SEV_INFO,
+                        "App 更新清单已切换备用源",
+                        "主地址不可用，已自动回退至 " + candidateUrl + "。前置错误: " + joinErrors(attemptErrors),
+                        null,
+                        candidateUrl
+                    );
+                }
+                cachedLaunchCheckResult = evaluated;
+                return evaluated;
+            } catch (Exception e) {
+                attemptErrors.add(candidateUrl + ": " + e.getMessage());
+            }
         }
 
-        if (rawBytes == null || rawBytes.length == 0 || rawBytes.length > MAX_MANIFEST_BYTES) {
-            String msg = "update.json 响应大小无效";
-            recordDiag(
-                "APP_UPDATE_INVALID_MANIFEST",
-                NightcordDiagnostics.SEV_WARN,
-                "原生 App 更新清单无效",
-                msg,
-                null,
-                checkedUrl
-            );
-            return continueResult(msg);
-        }
-
-        try {
-            return evaluateManifestJson(new String(rawBytes, StandardCharsets.UTF_8), installedVersion);
-        } catch (Exception e) {
-            recordDiag(
-                "APP_UPDATE_INVALID_MANIFEST",
-                NightcordDiagnostics.SEV_WARN,
-                "解析原生 App 更新清单失败",
-                e.getMessage(),
-                e,
-                checkedUrl
-            );
-            return continueResult(e.getMessage());
-        }
+        String combined = joinErrors(attemptErrors);
+        String lastUrl = manifestUrls.get(manifestUrls.size() - 1);
+        boolean invalidPayload = combined.contains("HTML") || combined.contains("JSON") || combined.contains("missing platforms");
+        recordDiag(
+            invalidPayload ? "APP_UPDATE_INVALID_MANIFEST" : "APP_UPDATE_CHECK_FAILED",
+            NightcordDiagnostics.SEV_WARN,
+            invalidPayload ? "原生 App 更新清单无效" : "检查原生 App 更新失败",
+            combined,
+            null,
+            lastUrl
+        );
+        return continueResult(combined);
     }
 
     public static UpdateCheckResult evaluateManifestJson(String jsonText, String currentVersion)
         throws JSONException {
+        return evaluateManifestJson(jsonText, currentVersion, "");
+    }
+
+    public static UpdateCheckResult evaluateManifestJson(
+        String jsonText,
+        String currentVersion,
+        String sourceUrl
+    ) throws JSONException {
         Semver current = Semver.parse(currentVersion);
         if (current == null) {
             throw new IllegalArgumentException("Invalid local app version: " + currentVersion);
         }
+        if (jsonText == null || looksLikeHtmlPayload(jsonText.getBytes(StandardCharsets.UTF_8))) {
+            throw new IllegalArgumentException("Expected JSON manifest, received HTML fallback");
+        }
         JSONObject root = new JSONObject(jsonText);
+        String catalogAssetPath = "";
+        if (!root.has("platforms") && root.has("releases")) {
+            JSONArray releases = root.optJSONArray("releases");
+            if (releases != null && releases.length() > 0) {
+                String latestTag = root.optString("latestVersion", "").trim();
+                JSONObject selected = null;
+                for (int i = 0; i < releases.length(); i++) {
+                    JSONObject rel = releases.optJSONObject(i);
+                    if (rel == null) {
+                        continue;
+                    }
+                    if (selected == null) {
+                        selected = rel;
+                    }
+                    if (!latestTag.isEmpty() && latestTag.equals(rel.optString("version", "").trim())) {
+                        selected = rel;
+                        break;
+                    }
+                }
+                if (selected != null && selected.optJSONObject("manifest") != null) {
+                    JSONArray assets = selected.optJSONArray("assets");
+                    if (assets != null) {
+                        for (int i = 0; i < assets.length(); i++) {
+                            JSONObject a = assets.optJSONObject(i);
+                            if (a != null && "android".equalsIgnoreCase(a.optString("platform", ""))) {
+                                String p = a.optString("path", "").trim();
+                                String name = a.optString("name", "").trim().toLowerCase(Locale.US);
+                                if (p.startsWith("/app/releases/") && (a.optBoolean("isPrimary", false) || name.endsWith(".apk"))) {
+                                    catalogAssetPath = OFFICIAL_SITE_ORIGIN + p;
+                                    if (a.optBoolean("isPrimary", false)) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    root = selected.optJSONObject("manifest");
+                }
+            }
+        }
+
         JSONObject platforms = root.optJSONObject("platforms");
         if (platforms == null) {
             throw new IllegalArgumentException("update.json missing platforms");
@@ -408,16 +597,19 @@ public class NightcordAppUpdater {
                 minRaw,
                 "",
                 "",
+                Collections.emptyList(),
                 "",
                 "",
                 "",
                 0L,
+                sourceUrl,
                 ""
             );
         }
 
         boolean mandatory = android.optBoolean("forceUpdate", false) || belowMinimum;
-        String downloadUrl = android.optString("downloadUrl", "").trim();
+        String githubDownloadUrl = android.optString("downloadUrl", "").trim();
+        String explicitOfficial = android.optString("officialDownloadUrl", "").trim();
         String releaseUrl = android.optString("releaseUrl", "").trim();
         String sha256 = android.optString("sha256", "").trim().toLowerCase(Locale.US);
         String changelog = android.optString("changelog", "").trim();
@@ -427,13 +619,23 @@ public class NightcordAppUpdater {
             "Nightcord-v" + latestRaw + "-android-release.apk"
         );
 
-        if (!isTrustedAppUpdateUrl(downloadUrl)) {
-            throw new IllegalArgumentException("Untrusted Android APK downloadUrl: " + downloadUrl);
+        List<String> downloadCandidates = new ArrayList<>();
+        addTrustedCandidate(downloadCandidates, catalogAssetPath);
+        addTrustedCandidate(downloadCandidates, explicitOfficial);
+        addTrustedCandidate(downloadCandidates, buildOfficialReleaseUrl(latestRaw, fileName));
+        addTrustedCandidate(downloadCandidates, githubDownloadUrl);
+
+        if (!githubDownloadUrl.isEmpty() && !isTrustedAppUpdateUrl(githubDownloadUrl)) {
+            throw new IllegalArgumentException("Untrusted Android APK downloadUrl: " + githubDownloadUrl);
+        }
+        if (downloadCandidates.isEmpty()) {
+            throw new IllegalArgumentException("Untrusted Android APK downloadUrl: " + githubDownloadUrl);
         }
         if (!isValidSha256Hex(sha256)) {
             throw new IllegalArgumentException("Missing or invalid SHA-256 checksum for Android APK");
         }
 
+        String primaryDownloadUrl = downloadCandidates.get(0);
         return new UpdateCheckResult(
             mandatory ? Status.FORCED_UPDATE : Status.OPTIONAL_UPDATE,
             true,
@@ -443,13 +645,25 @@ public class NightcordAppUpdater {
             latestRaw,
             minRaw,
             changelog,
-            downloadUrl,
+            primaryDownloadUrl,
+            downloadCandidates,
             releaseUrl,
             sha256,
             fileName,
             size,
+            sourceUrl,
             ""
         );
+    }
+
+    private static void addTrustedCandidate(List<String> target, String candidate) {
+        if (candidate == null) {
+            return;
+        }
+        String trimmed = candidate.trim();
+        if (!trimmed.isEmpty() && isTrustedAppUpdateUrl(trimmed) && !target.contains(trimmed)) {
+            target.add(trimmed);
+        }
     }
 
     public File downloadAndVerifyApk(
@@ -459,90 +673,153 @@ public class NightcordAppUpdater {
         if (update == null || !update.updateAvailable) {
             throw new IOException("没有可下载的 App 更新");
         }
-        if (!isTrustedAppUpdateUrl(update.downloadUrl)) {
-            String msg = "APK 下载地址不在受信任的 GitHub HTTPS 白名单域名内";
-            recordDiag("APP_UPDATE_DOWNLOAD_FAILED", NightcordDiagnostics.SEV_ERROR, "APK 下载被拒绝", msg, null, update.downloadUrl);
-            throw new IOException(msg);
+        if (!downloadInFlight.compareAndSet(false, true)) {
+            throw new IOException("已有更新包下载任务正在进行中，请稍候。");
         }
-        if (!isValidSha256Hex(update.sha256)) {
-            String msg = "更新清单缺少有效 SHA-256 摘要，已取消下载";
-            recordDiag("APP_UPDATE_SHA256_MISMATCH", NightcordDiagnostics.SEV_ERROR, "APK 校验失败", msg, null, update.downloadUrl);
-            throw new IOException(msg);
-        }
-        if (!updatesDir.exists() && !updatesDir.mkdirs()) {
-            throw new IOException("无法创建更新缓存目录");
-        }
-
-        String safeName = sanitizeApkFilename(
-            update.fileName,
-            "Nightcord-v" + update.latestVersion + "-android-release.apk"
-        );
-        File finalApk = new File(updatesDir, safeName);
-        if (finalApk.exists()) {
-            try {
-                if (verifyFileSha256(finalApk, update.sha256)) {
-                    if (progressListener != null) {
-                        progressListener.onProgress(finalApk.length(), finalApk.length(), 100);
-                    }
-                    return finalApk;
-                }
-            } catch (Exception ignored) {
-            }
-            //noinspection ResultOfMethodCallIgnored
-            finalApk.delete();
-        }
-
-        File partFile = new File(updatesDir, safeName + ".part");
-        //noinspection ResultOfMethodCallIgnored
-        partFile.delete();
-
         try {
-            transport.downloadToFile(update.downloadUrl, partFile, update.expectedSize, progressListener);
-        } catch (IOException e) {
-            //noinspection ResultOfMethodCallIgnored
-            partFile.delete();
-            recordDiag(
-                "APP_UPDATE_DOWNLOAD_FAILED",
-                NightcordDiagnostics.SEV_ERROR,
-                "下载新版 APK 失败",
-                e.getMessage(),
-                e,
-                update.downloadUrl
-            );
-            throw e;
-        }
-
-        try {
-            if (!verifyFileSha256(partFile, update.sha256)) {
-                //noinspection ResultOfMethodCallIgnored
-                partFile.delete();
-                String msg = "APK 文件 SHA-256 校验不匹配，已清除异常安装包";
-                recordDiag(
-                    "APP_UPDATE_SHA256_MISMATCH",
-                    NightcordDiagnostics.SEV_ERROR,
-                    "APK 完整性校验失败",
-                    msg,
-                    null,
-                    update.downloadUrl
-                );
+            if (!isValidSha256Hex(update.sha256)) {
+                String msg = "更新清单缺少有效 SHA-256 摘要，已取消下载";
+                recordDiag("APP_UPDATE_SHA256_MISMATCH", NightcordDiagnostics.SEV_ERROR, "APK 校验失败", msg, null, update.downloadUrl);
                 throw new IOException(msg);
             }
-        } catch (NoSuchAlgorithmException e) {
-            //noinspection ResultOfMethodCallIgnored
-            partFile.delete();
-            throw new IOException("设备不支持 SHA-256 校验", e);
-        }
 
-        if (finalApk.exists()) {
-            //noinspection ResultOfMethodCallIgnored
-            finalApk.delete();
+            List<String> candidates = new ArrayList<>();
+            if (update.downloadUrls != null) {
+                for (String u : update.downloadUrls) {
+                    addTrustedCandidate(candidates, u);
+                }
+            }
+            addTrustedCandidate(candidates, update.downloadUrl);
+            if (candidates.isEmpty()) {
+                String msg = "APK 下载地址不在受信任的 HTTPS 白名单域名内";
+                recordDiag("APP_UPDATE_DOWNLOAD_FAILED", NightcordDiagnostics.SEV_ERROR, "APK 下载被拒绝", msg, null, update.downloadUrl);
+                throw new IOException(msg);
+            }
+            if (!updatesDir.exists() && !updatesDir.mkdirs()) {
+                throw new IOException("无法创建更新缓存目录");
+            }
+
+            String safeName = sanitizeApkFilename(
+                update.fileName,
+                "Nightcord-v" + update.latestVersion + "-android-release.apk"
+            );
+            File finalApk = new File(updatesDir, safeName);
+            if (finalApk.exists()) {
+                try {
+                    if (verifyFileSha256(finalApk, update.sha256)) {
+                        if (progressListener != null) {
+                            progressListener.onProgress(finalApk.length(), finalApk.length(), 100);
+                        }
+                        return finalApk;
+                    }
+                } catch (Exception ignored) {
+                }
+                //noinspection ResultOfMethodCallIgnored
+                finalApk.delete();
+            }
+
+            File partFile = new File(updatesDir, safeName + ".part");
+            List<String> attemptErrors = new ArrayList<>();
+            boolean hadShaMismatch = false;
+
+            for (String candidateUrl : candidates) {
+                //noinspection ResultOfMethodCallIgnored
+                partFile.delete();
+                try {
+                    transport.downloadToFile(candidateUrl, partFile, update.expectedSize, progressListener);
+                    byte[] magic = readFileHeader(partFile, 256);
+                    if (looksLikeHtmlPayload(magic)) {
+                        throw new IOException("下载源返回网页 HTML 回退页面而非 APK 安装包");
+                    }
+                    if (!verifyFileSha256(partFile, update.sha256)) {
+                        hadShaMismatch = true;
+                        throw new IOException("APK 文件 SHA-256 校验不匹配");
+                    }
+                    if (finalApk.exists()) {
+                        //noinspection ResultOfMethodCallIgnored
+                        finalApk.delete();
+                    }
+                    if (!partFile.renameTo(finalApk)) {
+                        throw new IOException("无法保存校验通过的安装包文件");
+                    }
+                    if (!attemptErrors.isEmpty()) {
+                        recordDiag(
+                            "APP_UPDATE_DOWNLOAD_FALLBACK",
+                            NightcordDiagnostics.SEV_INFO,
+                            "APK 下载已切换备用源",
+                            "已自动切换下载源并完成 SHA-256 校验 (" + candidateUrl + ")。前置失败: " + joinErrors(attemptErrors),
+                            null,
+                            candidateUrl
+                        );
+                    }
+                    return finalApk;
+                } catch (NoSuchAlgorithmException e) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    throw new IOException("设备不支持 SHA-256 校验", e);
+                } catch (IOException e) {
+                    //noinspection ResultOfMethodCallIgnored
+                    partFile.delete();
+                    attemptErrors.add(candidateUrl + ": " + e.getMessage());
+                    recordDiag(
+                        hadShaMismatch && e.getMessage() != null && e.getMessage().contains("SHA-256")
+                            ? "APP_UPDATE_SHA256_MISMATCH"
+                            : "APP_UPDATE_DOWNLOAD_FAILED",
+                        NightcordDiagnostics.SEV_WARN,
+                        "下载或校验 APK 失败，准备尝试备用源",
+                        e.getMessage(),
+                        e,
+                        candidateUrl
+                    );
+                }
+            }
+
+            String combined = "所有下载源均失败: " + joinErrors(attemptErrors);
+            recordDiag(
+                hadShaMismatch ? "APP_UPDATE_SHA256_MISMATCH" : "APP_UPDATE_DOWNLOAD_FAILED",
+                NightcordDiagnostics.SEV_ERROR,
+                hadShaMismatch ? "APK 完整性校验失败" : "下载新版 APK 失败",
+                combined,
+                null,
+                candidates.get(candidates.size() - 1)
+            );
+            throw new IOException(combined);
+        } finally {
+            downloadInFlight.set(false);
         }
-        if (!partFile.renameTo(finalApk)) {
-            //noinspection ResultOfMethodCallIgnored
-            partFile.delete();
-            throw new IOException("无法保存校验通过的安装包文件");
+    }
+
+    private static byte[] readFileHeader(File file, int maxBytes) throws IOException {
+        if (file == null || !file.isFile()) {
+            return new byte[0];
         }
-        return finalApk;
+        try (InputStream in = new FileInputStream(file)) {
+            byte[] buf = new byte[maxBytes];
+            int n = in.read(buf);
+            if (n <= 0) {
+                return new byte[0];
+            }
+            if (n == maxBytes) {
+                return buf;
+            }
+            byte[] slice = new byte[n];
+            System.arraycopy(buf, 0, slice, 0, n);
+            return slice;
+        }
+    }
+
+    private static String joinErrors(List<String> errors) {
+        if (errors == null || errors.isEmpty()) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < errors.size(); i++) {
+            if (i > 0) {
+                sb.append(" | ");
+            }
+            sb.append(errors.get(i));
+        }
+        return sb.toString();
     }
 
     public static boolean verifyFileSha256(File file, String expectedHex)
@@ -581,10 +858,12 @@ public class NightcordAppUpdater {
             "",
             "",
             "",
+            Collections.emptyList(),
             "",
             "",
             "",
             0L,
+            "",
             errMsg != null ? errMsg : ""
         );
     }
@@ -647,7 +926,11 @@ public class NightcordAppUpdater {
             try {
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
-                    throw new IOException("HTTP " + code + " reading update.json");
+                    throw new IOException("HTTP " + code + " reading update manifest");
+                }
+                String ct = conn.getContentType();
+                if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                    throw new IOException("Unexpected text/html Content-Type reading update manifest");
                 }
                 try (InputStream in = new BufferedInputStream(conn.getInputStream())) {
                     ByteArrayOutputStream out = new ByteArrayOutputStream();
@@ -657,7 +940,7 @@ public class NightcordAppUpdater {
                     while ((read = in.read(buf)) != -1) {
                         total += read;
                         if (total > MAX_MANIFEST_BYTES) {
-                            throw new IOException("update.json exceeds 128KB safety limit");
+                            throw new IOException("update manifest exceeds 512KB safety limit");
                         }
                         out.write(buf, 0, read);
                     }
@@ -680,6 +963,10 @@ public class NightcordAppUpdater {
                 int code = conn.getResponseCode();
                 if (code < 200 || code >= 300) {
                     throw new IOException("下载服务器返回 HTTP " + code);
+                }
+                String ct = conn.getContentType();
+                if (ct != null && ct.toLowerCase(Locale.US).contains("text/html")) {
+                    throw new IOException("下载服务器返回 HTML 页面而非 APK 安装包");
                 }
                 long headerLen = conn.getContentLengthLong();
                 long totalBytes = headerLen > 0L ? headerLen : Math.max(0L, expectedSize);
