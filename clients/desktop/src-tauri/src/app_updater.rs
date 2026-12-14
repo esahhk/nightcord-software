@@ -1416,6 +1416,62 @@ mod tests {
             res.download_urls,
             vec![
                 "https://download.esahhk.xyz/app/releases/2.8.1/custom-mirror-setup.exe".to_string(),
+                "https://download.esahhk.xyz/app/releases/2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe".to_string(),
+                "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe".to_string(),
+            ]
+        );
+        assert!(!res
+            .download_urls
+            .iter()
+            .any(|u| u.contains("nightcord.esahhk.xyz") || u.contains("raw.githubusercontent.com")));
+
+        let dedup_catalog = serde_json::json!({
+            "schemaVersion": 1,
+            "latestVersion": "2.8.1",
+            "releases": [
+                {
+                    "version": "2.8.1",
+                    "manifest": {
+                        "schemaVersion": 1,
+                        "platforms": {
+                            "windows": {
+                                "latestVersion": "2.8.1",
+                                "minimumVersion": "2.7.0",
+                                "forceUpdate": false,
+                                "changelog": "Catalog dedup test",
+                                "releaseUrl": "https://github.com/esahhk/nightcord-software/releases/tag/v2.8.1",
+                                "downloadUrl": "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe",
+                                "sha256": sha,
+                                "size": 2048,
+                                "fileName": "Nightcord-v2.8.1-windows-x64-setup.exe"
+                            }
+                        }
+                    },
+                    "assets": [
+                        {
+                            "name": "Nightcord-v2.8.1-windows-x64-setup.exe",
+                            "path": "/app/releases/2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe",
+                            "platform": "windows",
+                            "isPrimary": true
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string()
+        .into_bytes();
+        let dedup_res = parse_and_evaluate_manifest_with_source(
+            &dedup_catalog,
+            "windows",
+            "2.7.0",
+            OFFICIAL_APP_CATALOG_URL,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            dedup_res.download_urls,
+            vec![
+                "https://download.esahhk.xyz/app/releases/2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe".to_string(),
                 "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe".to_string(),
             ]
         );

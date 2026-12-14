@@ -3,7 +3,7 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Nightcord 客户端更新</title>
+    <title>Nightcord 更新</title>
     <style>
       * { box-sizing: border-box; }
       html, body {
@@ -14,13 +14,13 @@
         background: #3e365b;
         color: #efebf5;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Noto Sans JP", sans-serif;
-        user-select: none;
       }
       .wrap {
+        height: 100%;
+        padding: 24px 22px 20px;
         display: flex;
         flex-direction: column;
-        height: 100%;
-        padding: 20px 22px 18px;
+        justify-content: space-between;
         gap: 14px;
       }
       .header {
@@ -28,80 +28,65 @@
         align-items: center;
         gap: 12px;
       }
-      .icon {
-        width: 44px;
-        height: 44px;
+      .logo {
+        width: 42px;
+        height: 42px;
         flex-shrink: 0;
       }
-      .title {
-        margin: 0;
+      h1 {
+        margin: 0 0 3px;
         font-size: 17px;
-        font-weight: 700;
         color: #ffffff;
       }
-      .subtitle {
-        margin: 3px 0 0;
+      .ver {
         font-size: 12.5px;
         color: #c5bed4;
       }
       .badge {
-        display: inline-block;
+        display: none;
         margin-left: 8px;
-        padding: 1px 7px;
-        border-radius: 4px;
+        padding: 2px 7px;
+        border-radius: 6px;
         font-size: 11px;
         font-weight: 600;
         background: #fe55a8;
         color: #ffffff;
-        vertical-align: middle;
       }
-      .changelog {
+      .changelog-box {
         flex: 1;
-        background: #29203b;
+        min-height: 140px;
+        background: #2c2946;
         border: 1px solid #6b6483;
-        border-radius: 8px;
+        border-radius: 10px;
         padding: 12px 14px;
-        font-size: 13px;
-        line-height: 1.6;
-        color: #dcd7e5;
         overflow-y: auto;
+        font-size: 13px;
+        line-height: 1.65;
+        color: #dcd7e5;
         white-space: pre-wrap;
-        word-break: break-word;
       }
-      .meta {
-        font-size: 12px;
-        color: #a8a0b9;
-        line-height: 1.6;
-      }
-      .progress-box {
+      .progress-wrap {
         display: none;
         flex-direction: column;
         gap: 6px;
       }
-      .progress-box.visible {
-        display: flex;
-      }
-      .track {
+      .progress-track {
         width: 100%;
-        height: 8px;
-        background: #29203b;
-        border: 1px solid #6b6483;
-        border-radius: 4px;
+        height: 7px;
+        border-radius: 999px;
+        background: #241d38;
         overflow: hidden;
       }
-      .fill {
-        height: 100%;
+      .progress-bar {
         width: 0%;
-        background: #45ddfd;
-        transition: width 160ms ease-out;
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #8e4390 0%, #45ddfd 100%);
+        transition: width 150ms ease;
       }
       .progress-msg {
         font-size: 12px;
-        color: #dcd7e5;
-        word-break: break-word;
-      }
-      .progress-msg.error {
-        color: #ff8aa8;
+        color: #c5bed4;
       }
       .actions {
         display: flex;
@@ -109,136 +94,120 @@
         gap: 10px;
       }
       .btn {
-        border-radius: 6px;
-        padding: 8px 16px;
-        font-size: 13px;
-        font-weight: 600;
-        cursor: pointer;
-        border: 1px solid #6b6483;
+        border: 1px solid #7d7694;
         background: #51476a;
         color: #ffffff;
+        font-size: 13px;
+        font-weight: 600;
+        padding: 9px 18px;
+        border-radius: 8px;
+        cursor: pointer;
       }
       .btn:hover:not(:disabled) {
         background: #6b6483;
       }
-      .btn.primary {
-        border-color: #45ddfd;
-        background: #2f7f98;
-      }
-      .btn.primary:hover:not(:disabled) {
-        background: #3a97b4;
-      }
       .btn:disabled {
         opacity: 0.55;
         cursor: not-allowed;
+      }
+      .btn-primary {
+        background: #8e4390;
+        border-color: #fe55a8;
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: #a451a6;
       }
     </style>
   </head>
   <body>
     <main class="wrap">
       <div class="header">
-        <svg class="icon" viewBox="0 0 100 100" aria-hidden="true">
+        <svg class="logo" viewBox="0 0 100 100" aria-hidden="true">
           <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
           <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
           <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
           <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
         </svg>
         <div>
-          <h1 class="title">
-            发现新版本 Nightcord
-            <span id="nc-mandatory-badge" class="badge" style="display: none;">必须更新</span>
-          </h1>
-          <p id="nc-ver-line" class="subtitle">正在读取版本信息…</p>
+          <h1>发现 Nightcord 新版本<span id="upd-mandatory" class="badge">必须更新</span></h1>
+          <div id="upd-versions" class="ver">正在读取版本信息…</div>
         </div>
       </div>
 
-      <div id="nc-changelog" class="changelog">正在加载更新说明…</div>
-      <div id="nc-meta" class="meta"></div>
+      <div id="upd-changelog" class="changelog-box">加载更新日志…</div>
 
-      <div id="nc-progress-box" class="progress-box">
-        <div class="track">
-          <div id="nc-progress-fill" class="fill"></div>
+      <div id="upd-progress-wrap" class="progress-wrap">
+        <div class="progress-track">
+          <div id="upd-bar" class="progress-bar"></div>
         </div>
-        <div id="nc-progress-msg" class="progress-msg"></div>
+        <div id="upd-msg" class="progress-msg">准备下载…</div>
       </div>
 
       <div class="actions">
-        <button id="nc-later-btn" type="button" class="btn">稍后更新</button>
-        <button id="nc-start-btn" type="button" class="btn primary">立即更新</button>
+        <button id="btn-later" type="button" class="btn" onclick="laterAction()">稍后更新</button>
+        <button id="btn-start" type="button" class="btn btn-primary" onclick="startAction()">立即更新</button>
       </div>
     </main>
     <script>
       (function () {
-        var verLineEl = document.getElementById('nc-ver-line');
-        var badgeEl = document.getElementById('nc-mandatory-badge');
-        var changelogEl = document.getElementById('nc-changelog');
-        var metaEl = document.getElementById('nc-meta');
-        var progressBoxEl = document.getElementById('nc-progress-box');
-        var progressFillEl = document.getElementById('nc-progress-fill');
-        var progressMsgEl = document.getElementById('nc-progress-msg');
-        var laterBtn = document.getElementById('nc-later-btn');
-        var startBtn = document.getElementById('nc-start-btn');
-
-        function formatBytes(bytes) {
-          if (!bytes || bytes <= 0) return '';
-          return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
-        }
+        var verEl = document.getElementById('upd-versions');
+        var badgeEl = document.getElementById('upd-mandatory');
+        var logEl = document.getElementById('upd-changelog');
+        var progWrap = document.getElementById('upd-progress-wrap');
+        var barEl = document.getElementById('upd-bar');
+        var msgEl = document.getElementById('upd-msg');
+        var btnLater = document.getElementById('btn-later');
+        var btnStart = document.getElementById('btn-start');
 
         window.__ncInitAppUpdate = function (info) {
           var data = info || {};
-          var cur = data.currentVersion || 'unknown';
-          var latest = data.latestVersion || 'unknown';
-          verLineEl.textContent = '当前版本 v' + cur + ' → 最新版本 v' + latest;
-          badgeEl.style.display = data.mandatory ? 'inline-block' : 'none';
-          laterBtn.style.display = data.mandatory ? 'none' : 'inline-block';
-          changelogEl.textContent = (data.changelog && data.changelog.trim()) || '常规稳定性与兼容修复。';
-
-          var parts = [];
-          if (data.fileName) parts.push('安装包: ' + data.fileName);
-          var sizeStr = formatBytes(data.expectedSize);
-          if (sizeStr) parts.push('大小: ' + sizeStr);
-          if (data.downloadUrl) {
-            try {
-              parts.push('主下载源: ' + new URL(data.downloadUrl).hostname);
-            } catch (e) {}
+          var cur = data.currentVersion || '-';
+          var latest = data.latestVersion || '-';
+          verEl.textContent = '当前版本 v' + cur + ' → 最新版本 v' + latest;
+          logEl.textContent = data.changelog || '包含稳定性修复与体验优化。';
+          if (data.mandatory) {
+            badgeEl.style.display = 'inline-block';
+            btnLater.style.display = 'none';
+          } else {
+            badgeEl.style.display = 'none';
+            btnLater.style.display = 'inline-block';
           }
-          metaEl.textContent = parts.join(' · ');
         };
 
         window.__ncUpdateProgress = function (progress) {
           var p = progress || {};
-          progressBoxEl.classList.add('visible');
+          progWrap.style.display = 'flex';
           var pct = typeof p.percent === 'number' ? Math.max(0, Math.min(100, p.percent)) : 0;
-          progressFillEl.style.width = pct + '%';
-          progressMsgEl.textContent = p.message || '';
+          barEl.style.width = pct + '%';
+          msgEl.textContent = p.message || '';
           if (p.phase === 'error') {
-            progressMsgEl.classList.add('error');
-            startBtn.disabled = false;
-            startBtn.textContent = '重试更新';
-          } else {
-            progressMsgEl.classList.remove('error');
-            if (p.phase === 'launching') {
-              startBtn.disabled = false;
-              startBtn.textContent = '已完成校验';
-            }
+            btnStart.disabled = false;
+            btnStart.textContent = '重试更新';
+            btnLater.disabled = false;
+          } else if (p.phase === 'launching') {
+            btnStart.disabled = true;
+            btnStart.textContent = '已完成';
+            btnLater.disabled = true;
           }
         };
 
-        laterBtn.addEventListener('click', function () {
-          window.location.href = '?nc_action=later';
-        });
+        window.startAction = function () {
+          btnStart.disabled = true;
+          btnStart.textContent = '正在更新…';
+          btnLater.disabled = true;
+          progWrap.style.display = 'flex';
+          msgEl.textContent = '正在连接下载服务器…';
+          window.location.search = '?nc_action=start&_ts=' + Date.now();
+        };
 
-        startBtn.addEventListener('click', function () {
-          startBtn.disabled = true;
-          startBtn.textContent = '正在准备下载…';
-          progressBoxEl.classList.add('visible');
-          progressMsgEl.classList.remove('error');
-          progressMsgEl.textContent = '正在连接主下载源 download.esahhk.xyz…';
-          window.location.href = '?nc_action=start';
-        });
+        window.laterAction = function () {
+          window.location.search = '?nc_action=later&_ts=' + Date.now();
+        };
 
         window.addEventListener('DOMContentLoaded', function () {
-          window.location.href = '?nc_action=ready';
+          if (!window.location.search.includes('nc_action=')) {
+            window.location.search = '?nc_action=ready&_ts=' + Date.now();
+          }
         });
       })();
     </script>

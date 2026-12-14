@@ -399,6 +399,49 @@ test('App manifest checks official website (/app/update.json -> /app/version.jso
     'https://download.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-android-release.apk',
     'https://github.com/esahhk/nightcord-software/releases/download/v2.8.2/Nightcord-v2.8.2-android-release.apk',
   ]);
+
+  const customCatalogEntry = parseAppUpdateManifest(
+    JSON.stringify({
+      schemaVersion: 1,
+      latestVersion: '2.8.2',
+      releases: [
+        {
+          version: '2.8.2',
+          manifest: {
+            schemaVersion: 1,
+            platforms: {
+              windows: {
+                latestVersion: '2.8.2',
+                minimumVersion: '2.7.0',
+                forceUpdate: false,
+                changelog: 'Custom catalog mirror',
+                releaseUrl: 'https://github.com/esahhk/nightcord-software/releases/tag/v2.8.2',
+                downloadUrl:
+                  'https://github.com/esahhk/nightcord-software/releases/download/v2.8.2/Nightcord-v2.8.2-windows-x64-setup.exe',
+                sha256: sha,
+                size: 4096,
+                fileName: 'Nightcord-v2.8.2-windows-x64-setup.exe',
+              },
+            },
+          },
+          assets: [
+            {
+              name: 'Nightcord-v2.8.2-windows-x64-setup.exe',
+              path: '/app/releases/2.8.2/custom-mirror-setup.exe',
+              platform: 'windows',
+              isPrimary: true,
+            },
+          ],
+        },
+      ],
+    }),
+    'windows',
+  );
+  assert.deepEqual(customCatalogEntry.downloadUrls, [
+    'https://download.esahhk.xyz/app/releases/2.8.2/custom-mirror-setup.exe',
+    'https://download.esahhk.xyz/app/releases/2.8.2/Nightcord-v2.8.2-windows-x64-setup.exe',
+    'https://github.com/esahhk/nightcord-software/releases/download/v2.8.2/Nightcord-v2.8.2-windows-x64-setup.exe',
+  ]);
 });
 
 test('Installer download tries download.esahhk.xyz first and falls back to GitHub Releases', async () => {

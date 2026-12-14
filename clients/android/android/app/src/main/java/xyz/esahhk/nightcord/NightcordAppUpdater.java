@@ -421,6 +421,19 @@ public class NightcordAppUpdater {
         }
     }
 
+    private static String extractReleaseFileName(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        String trimmed = raw.trim();
+        int slash = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'));
+        String base = slash >= 0 ? trimmed.substring(slash + 1).trim() : trimmed;
+        if (base.isEmpty() || ".".equals(base) || "..".equals(base) || base.contains("..")) {
+            return "";
+        }
+        return base;
+    }
+
     private static String buildEncodedReleaseUrl(String prefix, String version, String fileName) {
         if (version == null || fileName == null) {
             return "";
@@ -429,12 +442,16 @@ public class NightcordAppUpdater {
         if (cleanVer.startsWith("v") || cleanVer.startsWith("V")) {
             cleanVer = cleanVer.substring(1);
         }
-        String safeFile = sanitizeApkFilename(fileName, "");
-        if (cleanVer.isEmpty() || safeFile.isEmpty() || cleanVer.contains("..")) {
+        String cleanFile = extractReleaseFileName(fileName);
+        if (cleanVer.isEmpty()
+            || cleanFile.isEmpty()
+            || cleanVer.contains("..")
+            || cleanVer.contains("/")
+            || cleanVer.contains("\\")) {
             return "";
         }
         String base = prefix.endsWith("/") ? prefix.substring(0, prefix.length() - 1) : prefix;
-        return base + "/" + encodePathSegment(cleanVer) + "/" + encodePathSegment(safeFile);
+        return base + "/" + encodePathSegment(cleanVer) + "/" + encodePathSegment(cleanFile);
     }
 
     public static String buildPrimaryDownloadServerUrl(String version, String fileName) {
@@ -662,12 +679,18 @@ public class NightcordAppUpdater {
             throw new IllegalArgumentException("Mismatched non-Android artifact downloadUrl: " + githubDownloadUrl);
         }
 
+        String urlFileName = (!rawFileName.isEmpty()
+            && !rawFileName.contains("..")
+            && !rawFileName.contains("/")
+            && !rawFileName.contains("\\"))
+            ? rawFileName
+            : fileName;
         List<String> downloadCandidates = new ArrayList<>();
         if (!catalogRelPath.isEmpty()) {
             addTrustedCandidate(downloadCandidates, DOWNLOAD_SITE_ORIGIN + catalogRelPath);
         }
         addTrustedCandidate(downloadCandidates, explicitOfficial);
-        addTrustedCandidate(downloadCandidates, buildPrimaryDownloadServerUrl(latestRaw, fileName));
+        addTrustedCandidate(downloadCandidates, buildPrimaryDownloadServerUrl(latestRaw, urlFileName));
         addTrustedCandidate(downloadCandidates, githubDownloadUrl);
 
         if (!githubDownloadUrl.isEmpty() && !isTrustedAppUpdateUrl(githubDownloadUrl)) {

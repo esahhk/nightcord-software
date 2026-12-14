@@ -14,203 +14,153 @@
         background: #51476a;
         color: #efebf5;
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Noto Sans JP", sans-serif;
-        overflow: hidden;
-        user-select: none;
-      }
-      .shell {
-        display: flex;
-        flex-direction: column;
-        width: 100%;
-        height: 100%;
-      }
-      .topbar {
-        height: 30px;
-        flex-shrink: 0;
-        background: #3e365b;
-        border-bottom: 1px solid #29203b;
-        display: flex;
-        align-items: center;
-        justify-content: flex-end;
-        padding: 0 14px;
-        gap: 8px;
-      }
-      .dot {
-        width: 10px;
-        height: 10px;
-        border-radius: 50%;
-      }
-      .stage {
-        flex: 1;
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 24px;
       }
-      .card {
-        width: 100%;
-        max-width: 390px;
+      .boot-card {
+        width: min(360px, calc(100vw - 40px));
         background: #3e365b;
         border: 1px solid #6b6483;
-        border-radius: 12px;
+        border-radius: 14px;
         padding: 28px 24px 24px;
         display: flex;
         flex-direction: column;
         align-items: center;
         text-align: center;
-        box-shadow: 0 16px 40px rgba(20, 14, 34, 0.42);
+        box-shadow: 0 18px 48px rgba(24, 18, 38, 0.45);
       }
-      .icon {
-        width: 56px;
-        height: 56px;
+      .boot-icon {
+        width: 68px;
+        height: 68px;
         margin-bottom: 14px;
       }
       .title {
-        margin: 0;
-        font-size: 16px;
+        margin: 0 0 6px;
+        font-size: 18px;
         font-weight: 700;
         color: #ffffff;
-        line-height: 1.4;
+        letter-spacing: 0.02em;
       }
-      .detail {
-        margin: 8px 0 0;
+      .subtitle {
+        margin: 0 0 18px;
         font-size: 13px;
-        color: #dcd7e5;
-        line-height: 1.5;
+        color: #c5bed4;
         min-height: 20px;
+        line-height: 1.45;
       }
-      .progress-wrap {
+      .progress-track {
         width: 100%;
-        margin-top: 16px;
-      }
-      .track {
-        width: 100%;
-        height: 8px;
+        height: 6px;
+        border-radius: 999px;
         background: #29203b;
-        border: 1px solid #6b6483;
-        border-radius: 4px;
         overflow: hidden;
-        position: relative;
       }
-      .fill {
-        height: 100%;
-        width: 0%;
-        background: #45ddfd;
-        border-radius: 4px;
-        transition: width 160ms ease-out;
-      }
-      .fill.indeterminate {
+      .progress-bar {
         width: 32%;
-        position: absolute;
-        left: 0;
-        animation: nc-slide 1.2s ease-in-out infinite;
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, #8e4390 0%, #45ddfd 100%);
+        transition: width 180ms ease;
       }
-      @keyframes nc-slide {
-        0% { transform: translateX(-100%); }
+      .progress-bar.indeterminate {
+        animation: ncIndeterminate 1.2s ease-in-out infinite;
+      }
+      @keyframes ncIndeterminate {
+        0% { transform: translateX(-110%); }
         100% { transform: translateX(340%); }
       }
-      .meta-row {
-        margin-top: 8px;
-        display: flex;
-        justify-content: space-between;
-        font-size: 11.5px;
-        color: #a8a0b9;
+      .detail {
+        margin-top: 10px;
+        font-size: 12px;
+        color: #a99fc2;
+        min-height: 16px;
       }
       .retry-btn {
+        margin-top: 16px;
         display: none;
-        margin-top: 18px;
-        padding: 8px 20px;
+        border: 1px solid #7d7694;
         background: #51476a;
-        border: 1px solid #45ddfd;
-        border-radius: 6px;
         color: #ffffff;
         font-size: 13px;
         font-weight: 600;
+        padding: 8px 18px;
+        border-radius: 8px;
         cursor: pointer;
       }
       .retry-btn:hover {
         background: #6b6483;
+        border-color: #45ddfd;
       }
     </style>
   </head>
   <body>
-    <div class="shell">
-      <div class="topbar" aria-hidden="true">
-        <span class="dot" style="background: #45ddfd"></span>
-        <span class="dot" style="background: #ffdd57"></span>
-        <span class="dot" style="background: #fe55a8"></span>
+    <main class="boot-card">
+      <svg class="boot-icon" viewBox="0 0 100 100" aria-hidden="true">
+        <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
+        <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
+        <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
+        <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
+      </svg>
+      <h1 class="title">25時、ナイトコードで。</h1>
+      <p id="boot-status" class="subtitle">正在检查线上版本与资源完整性…</p>
+      <div class="progress-track">
+        <div id="boot-bar" class="progress-bar indeterminate"></div>
       </div>
-      <main class="stage">
-        <section class="card">
-          <svg class="icon" viewBox="0 0 100 100" aria-hidden="true">
-            <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
-            <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
-            <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
-            <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
-          </svg>
-          <h1 id="nc-title" class="title">正在准备启动 Nightcord…</h1>
-          <p id="nc-detail" class="detail">正在检查本地网页缓存与远端版本</p>
-          <div class="progress-wrap">
-            <div class="track">
-              <div id="nc-fill" class="fill indeterminate"></div>
-            </div>
-            <div class="meta-row">
-              <span id="nc-count"></span>
-              <span id="nc-version"></span>
-            </div>
-          </div>
-          <button id="nc-retry" type="button" class="retry-btn">重试检查</button>
-        </section>
-      </main>
-    </div>
+      <div id="boot-detail" class="detail">准备启动 Nightcord</div>
+      <button id="boot-retry" type="button" class="retry-btn" onclick="retryBoot()">重新检查</button>
+    </main>
     <script>
       (function () {
-        var titleEl = document.getElementById('nc-title');
-        var detailEl = document.getElementById('nc-detail');
-        var fillEl = document.getElementById('nc-fill');
-        var countEl = document.getElementById('nc-count');
-        var versionEl = document.getElementById('nc-version');
-        var retryEl = document.getElementById('nc-retry');
+        var statusEl = document.getElementById('boot-status');
+        var barEl = document.getElementById('boot-bar');
+        var detailEl = document.getElementById('boot-detail');
+        var retryEl = document.getElementById('boot-retry');
 
-        var STATUS_TEXT = {
-          checking: ['正在检查更新', '正在核对官网 /version.json 版本信息…'],
-          using_local: ['本地已是最新', '版本一致，直接加载本地 SHA-256 验证缓存…'],
-          downloading: ['正在下载网页资源', '检测到新版本，正在同步最新网页资源…'],
-          verifying: ['正在校验资源完整性', '正在验证文件 SHA-256 校验值…'],
-          updated: ['网页资源更新完成', '新版本已就绪，正在进入 Nightcord…'],
-          offline_cached: ['离线模式启动', '网络不可用，使用本地已验证缓存启动…'],
-          update_failed: ['更新失败，回退本地缓存', '保留上一份已验证可用版本启动…'],
-          first_boot_offline: ['首次启动需要联网', '未能获取到官网网页资源，请检查网络连接后重试。']
+        var LABELS = {
+          checking: '正在检查资源更新…',
+          downloading: '正在下载最新网页资源…',
+          verifying: '正在校验 SHA-256 完整性…',
+          updated: '更新完成，正在进入 Nightcord…',
+          using_local: '本地版本已是最新，直接启动…',
+          offline_cached: '当前处于离线状态，已切换本地缓存启动…',
+          update_failed: '资源更新失败，已自动回退上次可用缓存…',
+          first_boot_offline: '首次启动需要联网下载离线资源，请检查网络连接'
         };
 
-        retryEl.addEventListener('click', function () {
-          retryEl.style.display = 'none';
-          window.__ncSetBootStatus('checking', { completed: 0, total: 0, percent: -1 });
-          window.location.replace('?nc_retry=' + Date.now());
-        });
-
         window.__ncSetBootStatus = function (status, progress) {
-          var copy = STATUS_TEXT[status] || STATUS_TEXT.checking;
-          titleEl.textContent = copy[0];
-          detailEl.textContent = copy[1];
-
           var p = progress || {};
+          var text = LABELS[status] || '正在加载 Nightcord…';
+          statusEl.textContent = text;
+          retryEl.style.display = status === 'first_boot_offline' ? 'inline-block' : 'none';
+
           var pct = typeof p.percent === 'number' ? p.percent : -1;
           if (pct >= 0 && pct <= 100) {
-            fillEl.classList.remove('indeterminate');
-            fillEl.style.width = pct + '%';
+            barEl.classList.remove('indeterminate');
+            barEl.style.transform = 'none';
+            barEl.style.width = pct + '%';
           } else {
-            fillEl.style.width = '';
-            fillEl.classList.add('indeterminate');
+            barEl.style.width = '32%';
+            barEl.classList.add('indeterminate');
           }
 
-          if (typeof p.total === 'number' && p.total > 0) {
-            countEl.textContent = (p.completed || 0) + ' / ' + p.total + (pct >= 0 ? ' (' + pct + '%)' : '');
-          } else {
-            countEl.textContent = pct >= 0 ? pct + '%' : '';
+          var parts = [];
+          if (p.remoteVersion) {
+            parts.push('版本 ' + p.remoteVersion);
           }
+          if (typeof p.total === 'number' && p.total > 0 && typeof p.completed === 'number') {
+            parts.push(p.completed + ' / ' + p.total);
+          }
+          if (pct >= 0 && pct <= 100) {
+            parts.push(pct + '%');
+          }
+          detailEl.textContent = parts.join(' · ');
+        };
 
-          versionEl.textContent = p.remoteVersion ? 'Web v' + p.remoteVersion : '';
-          retryEl.style.display = status === 'first_boot_offline' ? 'inline-block' : 'none';
+        window.retryBoot = function () {
+          retryEl.style.display = 'none';
+          window.__ncSetBootStatus('checking', { percent: -1 });
+          window.location.search = '?nc_retry=' + Date.now();
         };
       })();
     </script>

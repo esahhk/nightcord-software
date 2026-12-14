@@ -86,6 +86,24 @@ public class NightcordAppUpdaterTest {
     }
 
     @Test
+    public void catalogJsonPrioritizesCustomAssetPathThenStandardThenGithub() throws Exception {
+        String sha = repeatChar('c', 64);
+        String catalog = "{\"schemaVersion\":1,\"latestVersion\":\"2.8.1\",\"releases\":[{\"version\":\"2.8.1\",\"manifest\":"
+            + manifestJson("2.8.1", "2.7.0", false, sha, "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-android-release.apk")
+            + ",\"assets\":[{\"name\":\"Nightcord-v2.8.1-android-release.apk\",\"path\":\"/app/releases/2.8.1/custom-mirror-release.apk\",\"platform\":\"android\",\"isPrimary\":true}]}]}";
+
+        NightcordAppUpdater.UpdateCheckResult res = NightcordAppUpdater.evaluateManifestJson(
+            catalog,
+            "2.7.0",
+            NightcordAppUpdater.OFFICIAL_APP_CATALOG_URL
+        );
+        assertEquals(3, res.downloadUrls.size());
+        assertEquals("https://download.esahhk.xyz/app/releases/2.8.1/custom-mirror-release.apk", res.downloadUrls.get(0));
+        assertEquals("https://download.esahhk.xyz/app/releases/2.8.1/Nightcord-v2.8.1-android-release.apk", res.downloadUrls.get(1));
+        assertEquals("https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-android-release.apk", res.downloadUrls.get(2));
+    }
+
+    @Test
     public void checksOfficialSiteFirstSkipsHtmlSpaFallbackAndFallsBackToGithub() throws Exception {
         File tmpDir = Files.createTempDirectory("nc-app-upd-fallback").toFile();
         try {
