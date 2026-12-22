@@ -580,6 +580,36 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
         })
     }
 
+    fileprivate func handleMainFrameLoadFailed(_ error: Error) {
+        let nsErr = error as NSError
+        if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+            return
+        }
+        fallbackHideWorkItem?.cancel()
+        appPageLoaded = false
+        stopIndeterminateAnimation()
+        NSLog("[NightcordWebView] main frame load failed (%@ %ld): %@", nsErr.domain, nsErr.code, nsErr.localizedDescription)
+        if let overlay = bootOverlay {
+            overlay.layer.removeAllAnimations()
+            overlay.alpha = 1.0
+            overlay.isHidden = false
+            view.bringSubviewToFront(overlay)
+        }
+        bootProgressSection?.isHidden = true
+        bootRetryButton?.isHidden = false
+        let lang = currentLanguageBucket()
+        if lang == "zh" {
+            bootTitleLabel?.text = "页面加载失败"
+            bootDetailLabel?.text = "无法加载本地 Nightcord 页面（\(nsErr.localizedDescription)），请点击重试。"
+        } else if lang == "ja" {
+            bootTitleLabel?.text = "ページを読み込めませんでした"
+            bootDetailLabel?.text = "ローカル Nightcord ページの読み込みに失敗しました（\(nsErr.localizedDescription)）。"
+        } else {
+            bootTitleLabel?.text = "Failed to Load Page"
+            bootDetailLabel?.text = "Could not load the local Nightcord bundle (\(nsErr.localizedDescription))."
+        }
+    }
+
     private func stopIndeterminateAnimation() {
         isIndeterminateAnimating = false
         bootProgressFill?.layer.removeAllAnimations()
@@ -1249,10 +1279,12 @@ private final class NightcordWebViewDelegateProxy: NSObject, WKNavigationDelegat
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         originalDelegate?.webView(webView, didFail: navigation, withError: error)
+        owner?.handleMainFrameLoadFailed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         originalDelegate?.webView(webView, didFailProvisionalNavigation: navigation, withError: error)
+        owner?.handleMainFrameLoadFailed(error)
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {

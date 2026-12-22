@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
@@ -268,6 +268,34 @@ fn fetch_single_version_url_once(
     })
 }
 
+fn build_cache_busted_version_url(base_url: &str, nonce: usize) -> String {
+    let trimmed = base_url.trim_end_matches(&['?', '&'][..]);
+    let sep = if trimmed.contains('?') { '&' } else { '?' };
+    format!("{trimmed}{sep}_nc_ts={}&_nc_n={nonce}", epoch_millis())
+}
+
+fn append_sync_log(cache_root: &Path, stage: &str, message: &str) {
+    const MAX_LOG_BYTES: u64 = 128 * 1024;
+    let log_path = cache_root.join("cache-sync.log");
+    let truncate = fs::metadata(&log_path)
+        .map(|m| m.len() >= MAX_LOG_BYTES)
+        .unwrap_or(false);
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    if let Ok(mut file) = opts.open(&log_path) {
+        let line: String = format!("[{}] [{stage}] {message}\n", epoch_millis())
+            .chars()
+            .filter(|c| *c != '\r')
+            .collect();
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
 pub fn fetch_version_manifest_from_urls<F>(
     urls: &[&str],
     mut get_once: F,
@@ -281,14 +309,7 @@ where
     for (idx, base_url) in urls.iter().enumerate() {
         let mut attempt_err: Option<FetchError> = None;
         for retry in 0..2 {
-            let busted = format!(
-                "{}{}?_nc_ts={}&_nc_n={}",
-                base_url.trim_end_matches('?'),
-                if base_url.contains('?') { "&" } else { "" },
-                epoch_millis(),
-                idx * 10 + retry
-            )
-            .replace("?&", "&");
+            let busted = build_cache_busted_version_url(base_url, idx * 10 + retry);
             match get_once(&busted) {
                 Ok((content_type, buf)) => {
                     if looks_like_html_payload(&buf, content_type.as_deref()) {
@@ -542,7 +563,12 @@ where
         match v_fetch() {
             Ok(ver_bytes) => match parse_remote_version_manifest(&ver_bytes) {
                 Ok(parsed) => resolved_remote_version = Some(parsed),
-                Err(_) => {
+                Err(reason) => {
+                    append_sync_log(
+                        cache_root,
+                        "version_manifest_parse",
+                        &format!("Invalid version.json payload: {reason}"),
+                    );
                     if let Some(cur) = existing_active {
                         on_progress(SyncProgress {
                             status: SyncStatus::UpdateFailed,
@@ -561,6 +587,11 @@ where
                 }
             },
             Err(err) => {
+                append_sync_log(
+                    cache_root,
+                    "version_manifest_fetch",
+                    &format!("is_network={} {}", err.is_network, err.message),
+                );
                 if let Some(cur) = existing_active {
                     let status = if err.is_network {
                         SyncStatus::OfflineCached
@@ -801,7 +832,12 @@ where
 
     match attempt {
         Ok(outcome) => outcome,
-        Err((_err_msg, is_network)) => {
+        Err((err_msg, is_network)) => {
+            append_sync_log(
+                cache_root,
+                "bundle_sync",
+                &format!("is_network={is_network} {err_msg}"),
+            );
             if let Some(stage_path) = stage_subdir {
                 let _ = fs::remove_dir_all(stage_path);
             }
@@ -1474,5 +1510,11 @@ mod tests {
         assert!(build_static_github_fallback_urls("/assets/index-hash.js").is_empty());
         assert!(validate_artifact("/favicon.png", b"<!doctype html><html></html>").is_err());
         assert!(validate_artifact("/favicon.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>").is_ok());
+
+        let with_query = build_cache_busted_version_url("https://nightcord.esahhk.xyz/version.json?channel=stable", 3);
+        assert!(with_query.contains("?channel=stable&_nc_ts="));
+        assert!(!with_query.contains("&?"));
+        let without_query = build_cache_busted_version_url("https://nightcord.esahhk.xyz/version.json", 0);
+        assert!(without_query.contains("/version.json?_nc_ts="));
     }
 }

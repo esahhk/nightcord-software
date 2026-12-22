@@ -10,12 +10,17 @@ import android.webkit.WebResourceResponse;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
+import java.io.EOFException;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InterruptedIOException;
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.NoRouteToHostException;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.URI;
 import java.net.URL;
@@ -321,7 +326,14 @@ public class NightcordWebCacheManager {
         publishDiagnosticsSnapshot();
 
         if (!isNetworkConnected()) {
-            if (hasBootableTier1OrTier3) {
+            if (!networkStatusOverride) {
+                logRun(
+                    NightcordDiagnostics.SEV_WARN,
+                    "network_probe",
+                    "系统当前未报告可用网络接口（可能是冷启动/VPN/双卡切换），仍尝试快速探测版本清单"
+                );
+            } else {
+                if (hasBootableTier1OrTier3) {
                 publishDiagnosticsSnapshot();
                 logRun(
                     NightcordDiagnostics.SEV_INFO,
@@ -363,6 +375,7 @@ public class NightcordWebCacheManager {
                 errId,
                 "离线且无可用内置或缓存资源"
             );
+            }
         }
 
         emit(callback, Status.CHECKING_UPDATE, 0, 0, -1);
@@ -1192,8 +1205,8 @@ public class NightcordWebCacheManager {
                         errSummary.append(" | ");
                     }
                     errSummary.append(baseUrl).append(": ").append(e.getMessage());
-                    // Retry same URL only on transient socket timeout/network glitch, otherwise fall back immediately
-                    if (!(e instanceof SocketTimeoutException) || attempt >= 1) {
+                    // Retry same URL once on transient network/socket errors, otherwise fall back immediately
+                    if (!isLikelyNetworkException(e) || attempt >= 1) {
                         break;
                     }
                 }
@@ -1261,7 +1274,7 @@ public class NightcordWebCacheManager {
                 return body;
             } catch (IOException e) {
                 primaryErr = e;
-                if (!(e instanceof SocketTimeoutException) || attempt >= 1) {
+                if (!isLikelyNetworkException(e) || attempt >= 1) {
                     break;
                 }
             }
@@ -1954,11 +1967,29 @@ public class NightcordWebCacheManager {
     }
 
     private static boolean isLikelyNetworkException(Exception e) {
-        return (
-            e instanceof UnknownHostException ||
-            e instanceof SocketTimeoutException ||
-            e instanceof javax.net.ssl.SSLException
-        );
+        Throwable cursor = e;
+        int depth = 0;
+        while (cursor != null && depth < 6) {
+            if (
+                cursor instanceof UnknownHostException ||
+                cursor instanceof SocketTimeoutException ||
+                cursor instanceof ConnectException ||
+                cursor instanceof NoRouteToHostException ||
+                cursor instanceof SocketException ||
+                cursor instanceof EOFException ||
+                cursor instanceof InterruptedIOException ||
+                cursor instanceof javax.net.ssl.SSLException
+            ) {
+                return true;
+            }
+            Throwable next = cursor.getCause();
+            if (next == cursor) {
+                break;
+            }
+            cursor = next;
+            depth++;
+        }
+        return false;
     }
 
     private static int extractHttpStatus(Exception e) {
@@ -2131,7 +2162,9 @@ public class NightcordWebCacheManager {
                                 TRUSTED_HOST.equals(host) ||
                                 "raw.githubusercontent.com".equals(host) ||
                                 "github.com".equals(host) ||
-                                "objects.githubusercontent.com".equals(host)
+                                "objects.githubusercontent.com".equals(host) ||
+                                "release-assets.githubusercontent.com".equals(host) ||
+                                "github-releases.githubusercontent.com".equals(host)
                             );
                         if (!trustedRedirect) {
                             throw new IOException("Rejected untrusted redirect host: " + host);

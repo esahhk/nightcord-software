@@ -152,30 +152,9 @@ final class NightcordWebCacheManager {
         }
         setActiveBundle(loadedBundle)
 
-        if !hasNetworkPath() {
-            if let existing = loadedBundle {
-                progressHandler(ProgressInfo(
-                    status: .offlineUsingCached,
-                    completed: 1,
-                    total: 1,
-                    percent: 100,
-                    remoteVersion: loadedRemoteVersion
-                ))
-                return SyncResult(
-                    status: .offlineUsingCached,
-                    canEnterApp: true,
-                    versionId: existing.versionId,
-                    remoteVersion: loadedRemoteVersion
-                )
-            }
-            progressHandler(ProgressInfo(
-                status: .firstBootOffline,
-                completed: 0,
-                total: 0,
-                percent: -1,
-                remoteVersion: nil
-            ))
-            return SyncResult(status: .firstBootOffline, canEnterApp: false, versionId: nil, remoteVersion: nil)
+        let networkReady = hasNetworkPath()
+        if !networkReady {
+            NSLog("[NightcordWebCache] NWPathMonitor reported unsatisfied path; probing version manifest before falling back to offline")
         }
 
         progressHandler(ProgressInfo(
@@ -571,7 +550,9 @@ final class NightcordWebCacheManager {
         var lastError: Error = FetchError.invalidPayload
 
         for (index, baseURL) in Self.versionManifestURLs.enumerated() {
-            guard let url = URL(string: "\(baseURL)?_nc_ts=\(ts)&_nc_n=\(index)") else {
+            let trimmed = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "?&"))
+            let sep = trimmed.contains("?") ? "&" : "?"
+            guard let url = URL(string: "\(trimmed)\(sep)_nc_ts=\(ts)&_nc_n=\(index)") else {
                 continue
             }
             do {
@@ -580,10 +561,12 @@ final class NightcordWebCacheManager {
                     allowedHosts: [Self.trustedHost, "raw.githubusercontent.com", "github.com"],
                     timeoutSeconds: 6.0,
                     maxBytes: Self.maxVersionManifestBytes,
-                    rejectHTMLContentType: true
+                    rejectHTMLContentType: true,
+                    acceptHeader: "application/json"
                 )
                 return try parseRemoteVersionJson(data)
             } catch let error {
+                NSLog("[NightcordWebCache] version manifest fetch failed (%@): %@", baseURL, error.localizedDescription)
                 lastError = error
             }
         }
@@ -645,7 +628,8 @@ final class NightcordWebCacheManager {
         allowedHosts: Set<String>,
         timeoutSeconds: TimeInterval,
         maxBytes: Int,
-        rejectHTMLContentType: Bool = false
+        rejectHTMLContentType: Bool = false,
+        acceptHeader: String? = nil
     ) throws -> Data {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = timeoutSeconds
@@ -658,6 +642,9 @@ final class NightcordWebCacheManager {
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeoutSeconds)
         request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        if let accept = acceptHeader, !accept.isEmpty {
+            request.setValue(accept, forHTTPHeaderField: "Accept")
+        }
 
         let semaphore = DispatchSemaphore(value: 0)
         var resultData: Data?
@@ -708,6 +695,10 @@ final class NightcordWebCacheManager {
                 NSURLErrorCannotConnectToHost,
                 NSURLErrorNetworkConnectionLost,
                 NSURLErrorDNSLookupFailed,
+                NSURLErrorDataNotAllowed,
+                NSURLErrorInternationalRoamingOff,
+                NSURLErrorCallIsActive,
+                NSURLErrorSecureConnectionFailed,
             ]
             return nsErr.domain == NSURLErrorDomain && codes.contains(nsErr.code)
         }
@@ -1139,17 +1130,50 @@ final class NightcordLoopbackServer {
         }
 
         var contentLength = 0
-        var reqContentType: String?
+        var isChunked = false
+        var reqHeaders: [String: String] = [:]
         for line in lines.dropFirst() {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
                 let value = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                if key == "content-length" {
+                switch key {
+                case "content-length":
                     contentLength = max(0, Int(value) ?? 0)
-                } else if key == "content-type" {
-                    reqContentType = value
+                case "transfer-encoding":
+                    if value.lowercased().contains("chunked") {
+                        isChunked = true
+                    }
+                case "content-type":
+                    reqHeaders["Content-Type"] = value
+                case "accept":
+                    reqHeaders["Accept"] = value
+                case "accept-language":
+                    reqHeaders["Accept-Language"] = value
+                case "user-agent":
+                    reqHeaders["User-Agent"] = value
+                case "cookie":
+                    reqHeaders["Cookie"] = value
+                case "authorization":
+                    reqHeaders["Authorization"] = value
+                case "origin":
+                    let lower = value.lowercased()
+                    if !lower.hasPrefix("http://127.0.0.1") && !lower.hasPrefix("http://localhost") {
+                        reqHeaders["Origin"] = value
+                    }
+                case "referer":
+                    let lower = value.lowercased()
+                    if !lower.hasPrefix("http://127.0.0.1") && !lower.hasPrefix("http://localhost") {
+                        reqHeaders["Referer"] = value
+                    }
+                default:
+                    break
                 }
             }
+        }
+
+        if isChunked {
+            writeResponse(clientFd: clientFd, status: 501, reason: "Not Implemented", contentType: "text/plain", body: Data("Chunked request body not supported".utf8), headOnly: false)
+            return
         }
 
         if contentLength > Self.maxReqBodyBytes {
@@ -1173,7 +1197,7 @@ final class NightcordLoopbackServer {
 
         let pathOnly = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "/"
         if pathOnly == "/api" || pathOnly.hasPrefix("/api/") {
-            proxyApiRequest(clientFd: clientFd, method: method, target: target, contentType: reqContentType, body: bodyData)
+            proxyApiRequest(clientFd: clientFd, method: method, target: target, headers: reqHeaders, body: bodyData)
             return
         }
 
@@ -1189,11 +1213,18 @@ final class NightcordLoopbackServer {
         }
     }
 
-    private func proxyApiRequest(clientFd: Int32, method: String, target: String, contentType: String?, body: Data) {
-        let allowedMethods: Set<String> = ["GET", "HEAD", "POST", "OPTIONS"]
-        guard allowedMethods.contains(method),
-              let upstreamURL = URL(string: NightcordWebCacheManager.trustedOrigin + target) else {
+    private func sanitizeHeaderValue(_ raw: String) -> String {
+        raw.filter { $0 != "\r" && $0 != "\n" }
+    }
+
+    private func proxyApiRequest(clientFd: Int32, method: String, target: String, headers: [String: String], body: Data) {
+        let allowedMethods: Set<String> = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+        guard allowedMethods.contains(method) else {
             writeResponse(clientFd: clientFd, status: 405, reason: "Method Not Allowed", contentType: "text/plain", body: Data("Method Not Allowed".utf8), headOnly: false)
+            return
+        }
+        guard let upstreamURL = URL(string: NightcordWebCacheManager.trustedOrigin + target) else {
+            writeResponse(clientFd: clientFd, status: 400, reason: "Bad Request", contentType: "text/plain", body: Data("Invalid API URL".utf8), headOnly: false)
             return
         }
 
@@ -1208,8 +1239,8 @@ final class NightcordLoopbackServer {
         var req = URLRequest(url: upstreamURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10.0)
         req.httpMethod = method
         req.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-        if let ct = contentType, !ct.isEmpty {
-            req.setValue(ct, forHTTPHeaderField: "Content-Type")
+        for (key, value) in headers where !value.isEmpty {
+            req.setValue(value, forHTTPHeaderField: key)
         }
         if !body.isEmpty {
             req.httpBody = body
@@ -1228,35 +1259,84 @@ final class NightcordLoopbackServer {
         task.resume()
         if sem.wait(timeout: .now() + 12.0) == .timedOut {
             task.cancel()
+            NSLog("[NightcordLoopback] /api proxy timed out (%@)", target)
             writeResponse(clientFd: clientFd, status: 503, reason: "Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"offline\":true}".utf8), headOnly: method == "HEAD")
             return
         }
-        if respErr != nil {
+        if let err = respErr {
+            NSLog("[NightcordLoopback] /api proxy error (%@): %@", target, err.localizedDescription)
             writeResponse(clientFd: clientFd, status: 503, reason: "Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"offline\":true}".utf8), headOnly: method == "HEAD")
             return
         }
         guard let httpResp = respObj as? HTTPURLResponse else {
+            NSLog("[NightcordLoopback] /api proxy non-HTTP response (%@)", target)
             writeResponse(clientFd: clientFd, status: 503, reason: "Service Unavailable", contentType: "application/json; charset=utf-8", body: Data("{\"offline\":true}".utf8), headOnly: method == "HEAD")
             return
         }
 
-        let rawReason = HTTPURLResponse.localizedString(forStatusCode: httpResp.statusCode)
-        let safeReason = rawReason.filter { $0 != "\r" && $0 != "\n" }
+        let safeReason = sanitizeHeaderValue(HTTPURLResponse.localizedString(forStatusCode: httpResp.statusCode))
         let reason = safeReason.isEmpty ? "OK" : safeReason
-        let rawCt = httpResp.value(forHTTPHeaderField: "Content-Type") ?? "application/json; charset=utf-8"
-        let safeCt = rawCt.filter { $0 != "\r" && $0 != "\n" }
+        let safeCt = sanitizeHeaderValue(httpResp.value(forHTTPHeaderField: "Content-Type") ?? "application/json; charset=utf-8")
+        let forwardNames: Set<String> = [
+            "cache-control",
+            "set-cookie",
+            "vary",
+            "etag",
+            "location",
+            "content-disposition",
+            "access-control-allow-origin",
+            "access-control-allow-methods",
+            "access-control-allow-headers",
+            "access-control-allow-credentials",
+        ]
+        var extraHeaders: [(String, String)] = []
+        for (rawKey, rawVal) in httpResp.allHeaderFields {
+            guard let keyStr = rawKey as? String,
+                  let valStr = rawVal as? String,
+                  forwardNames.contains(keyStr.lowercased()) else {
+                continue
+            }
+            let safeKey = sanitizeHeaderValue(keyStr)
+            let safeVal = sanitizeHeaderValue(valStr)
+            if !safeKey.isEmpty && !safeVal.isEmpty {
+                extraHeaders.append((safeKey, safeVal))
+            }
+        }
         let outBody = (respData ?? Data()).prefix(Self.maxApiRespBytes)
-        writeResponse(clientFd: clientFd, status: httpResp.statusCode, reason: reason, contentType: safeCt.isEmpty ? "application/json; charset=utf-8" : safeCt, body: Data(outBody), headOnly: method == "HEAD")
+        writeResponse(
+            clientFd: clientFd,
+            status: httpResp.statusCode,
+            reason: reason,
+            contentType: safeCt.isEmpty ? "application/json; charset=utf-8" : safeCt,
+            extraHeaders: extraHeaders,
+            localCacheHeaders: false,
+            body: Data(outBody),
+            headOnly: method == "HEAD"
+        )
     }
 
-    private func writeResponse(clientFd: Int32, status: Int, reason: String, contentType: String, body: Data, headOnly: Bool) {
-        let header = "HTTP/1.1 \(status) \(reason)\r\n" +
+    private func writeResponse(
+        clientFd: Int32,
+        status: Int,
+        reason: String,
+        contentType: String,
+        extraHeaders: [(String, String)] = [],
+        localCacheHeaders: Bool = true,
+        body: Data,
+        headOnly: Bool
+    ) {
+        var header = "HTTP/1.1 \(status) \(reason)\r\n" +
             "Content-Type: \(contentType)\r\n" +
             "Content-Length: \(body.count)\r\n" +
-            "Cache-Control: no-store\r\n" +
-            "X-Content-Type-Options: nosniff\r\n" +
-            "X-Nightcord-Cache: verified-local\r\n" +
-            "Connection: close\r\n\r\n"
+            "X-Content-Type-Options: nosniff\r\n"
+        if localCacheHeaders {
+            header += "Cache-Control: no-store\r\n" +
+                "X-Nightcord-Cache: verified-local\r\n"
+        }
+        for (name, value) in extraHeaders {
+            header += "\(sanitizeHeaderValue(name)): \(sanitizeHeaderValue(value))\r\n"
+        }
+        header += "Connection: close\r\n\r\n"
         writeAll(fd: clientFd, data: Data(header.utf8))
         if !headOnly && !body.isEmpty {
             writeAll(fd: clientFd, data: body)

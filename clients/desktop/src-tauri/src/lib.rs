@@ -43,6 +43,51 @@ mod linux_loopback {
         Ok(port)
     }
 
+    fn sanitize_header_value(raw: &str) -> String {
+        raw.chars().filter(|c| *c != '\r' && *c != '\n').collect()
+    }
+
+    fn is_loopback_origin(raw: &str) -> bool {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower.starts_with("http://127.0.0.1") || lower.starts_with("http://localhost")
+    }
+
+    fn write_response_with_headers(
+        stream: &mut TcpStream,
+        status: u16,
+        reason: &str,
+        content_type: &str,
+        extra_headers: &[(String, String)],
+        local_cache_headers: bool,
+        body: &[u8],
+        head_only: bool,
+    ) {
+        let mut header = format!(
+            "HTTP/1.1 {status} {reason}\r\n\
+             Content-Type: {content_type}\r\n\
+             Content-Length: {}\r\n\
+             X-Content-Type-Options: nosniff\r\n",
+            body.len()
+        );
+        if local_cache_headers {
+            header.push_str("Cache-Control: no-store\r\n");
+            header.push_str("X-Nightcord-Cache: verified-local\r\n");
+        }
+        for (name, val) in extra_headers {
+            let safe_name = sanitize_header_value(name);
+            let safe_val = sanitize_header_value(val);
+            if !safe_name.is_empty() && !safe_val.is_empty() {
+                header.push_str(&format!("{safe_name}: {safe_val}\r\n"));
+            }
+        }
+        header.push_str("Connection: close\r\n\r\n");
+        let _ = stream.write_all(header.as_bytes());
+        if !head_only && !body.is_empty() {
+            let _ = stream.write_all(body);
+        }
+        let _ = stream.flush();
+    }
+
     fn write_response(
         stream: &mut TcpStream,
         status: u16,
@@ -51,21 +96,16 @@ mod linux_loopback {
         body: &[u8],
         head_only: bool,
     ) {
-        let header = format!(
-            "HTTP/1.1 {status} {reason}\r\n\
-             Content-Type: {content_type}\r\n\
-             Content-Length: {}\r\n\
-             Cache-Control: no-store\r\n\
-             X-Content-Type-Options: nosniff\r\n\
-             X-Nightcord-Cache: verified-local\r\n\
-             Connection: close\r\n\r\n",
-            body.len()
+        write_response_with_headers(
+            stream,
+            status,
+            reason,
+            content_type,
+            &[],
+            true,
+            body,
+            head_only,
         );
-        let _ = stream.write_all(header.as_bytes());
-        if !head_only && !body.is_empty() {
-            let _ = stream.write_all(body);
-        }
-        let _ = stream.flush();
     }
 
     fn handle_connection(
@@ -101,9 +141,15 @@ mod linux_loopback {
 
         let mut total_hdr_bytes = req_line.len();
         let mut content_length: usize = 0;
+        let mut is_chunked = false;
         let mut req_content_type: Option<String> = None;
         let mut req_accept: Option<String> = None;
         let mut req_user_agent: Option<String> = None;
+        let mut req_cookie: Option<String> = None;
+        let mut req_authorization: Option<String> = None;
+        let mut req_accept_language: Option<String> = None;
+        let mut req_origin: Option<String> = None;
+        let mut req_referer: Option<String> = None;
 
         loop {
             let mut line = String::new();
@@ -130,16 +176,36 @@ mod linux_loopback {
             if let Some((k, v)) = trimmed.split_once(':') {
                 let key_lower = k.trim().to_ascii_lowercase();
                 let val = v.trim();
-                if key_lower == "content-length" {
-                    content_length = val.parse::<usize>().unwrap_or(0);
-                } else if key_lower == "content-type" {
-                    req_content_type = Some(val.to_string());
-                } else if key_lower == "accept" {
-                    req_accept = Some(val.to_string());
-                } else if key_lower == "user-agent" {
-                    req_user_agent = Some(val.to_string());
+                match key_lower.as_str() {
+                    "content-length" => content_length = val.parse::<usize>().unwrap_or(0),
+                    "transfer-encoding" => {
+                        if val.to_ascii_lowercase().contains("chunked") {
+                            is_chunked = true;
+                        }
+                    }
+                    "content-type" => req_content_type = Some(val.to_string()),
+                    "accept" => req_accept = Some(val.to_string()),
+                    "user-agent" => req_user_agent = Some(val.to_string()),
+                    "cookie" => req_cookie = Some(val.to_string()),
+                    "authorization" => req_authorization = Some(val.to_string()),
+                    "accept-language" => req_accept_language = Some(val.to_string()),
+                    "origin" => req_origin = Some(val.to_string()),
+                    "referer" => req_referer = Some(val.to_string()),
+                    _ => {}
                 }
             }
+        }
+
+        if is_chunked {
+            write_response(
+                &mut write_stream,
+                501,
+                "Not Implemented",
+                "text/plain",
+                b"Chunked request body not supported",
+                false,
+            );
+            return;
         }
 
         if content_length > MAX_REQ_BODY_BYTES {
@@ -165,7 +231,10 @@ mod linux_loopback {
 
         let path_only = target.split('?').next().unwrap_or("/");
         if path_only == "/api" || path_only.starts_with("/api/") {
-            if !matches!(method.as_str(), "GET" | "HEAD" | "POST" | "OPTIONS") {
+            if !matches!(
+                method.as_str(),
+                "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
+            ) {
                 write_response(
                     &mut write_stream,
                     405,
@@ -189,6 +258,25 @@ mod linux_loopback {
             if let Some(ref ua) = req_user_agent {
                 req = req.set("User-Agent", ua);
             }
+            if let Some(ref cookie) = req_cookie {
+                req = req.set("Cookie", cookie);
+            }
+            if let Some(ref auth) = req_authorization {
+                req = req.set("Authorization", auth);
+            }
+            if let Some(ref lang) = req_accept_language {
+                req = req.set("Accept-Language", lang);
+            }
+            if let Some(ref origin) = req_origin {
+                if !is_loopback_origin(origin) {
+                    req = req.set("Origin", origin);
+                }
+            }
+            if let Some(ref referer) = req_referer {
+                if !is_loopback_origin(referer) {
+                    req = req.set("Referer", referer);
+                }
+            }
             let upstream_result = if !req_body.is_empty() {
                 req.send_bytes(&req_body)
             } else {
@@ -197,37 +285,54 @@ mod linux_loopback {
             match upstream_result {
                 Ok(resp) | Err(ureq::Error::Status(_, resp)) => {
                     let status = resp.status();
-                    let status_text: String = resp
-                        .status_text()
-                        .chars()
-                        .filter(|c| *c != '\r' && *c != '\n')
-                        .collect();
+                    let status_text = sanitize_header_value(resp.status_text());
                     let safe_reason = if status_text.is_empty() {
                         "OK".to_string()
                     } else {
                         status_text
                     };
-                    let resp_ct: String = resp
-                        .header("Content-Type")
-                        .unwrap_or("application/json; charset=utf-8")
-                        .chars()
-                        .filter(|c| *c != '\r' && *c != '\n')
-                        .collect();
+                    let resp_ct = sanitize_header_value(
+                        resp.header("Content-Type")
+                            .unwrap_or("application/json; charset=utf-8"),
+                    );
+                    let mut extra_headers: Vec<(String, String)> = Vec::new();
+                    for header_name in [
+                        "Cache-Control",
+                        "Set-Cookie",
+                        "Vary",
+                        "ETag",
+                        "Location",
+                        "Content-Disposition",
+                        "Access-Control-Allow-Origin",
+                        "Access-Control-Allow-Methods",
+                        "Access-Control-Allow-Headers",
+                        "Access-Control-Allow-Credentials",
+                    ] {
+                        for val in resp.all(header_name) {
+                            let safe_val = sanitize_header_value(val);
+                            if !safe_val.is_empty() {
+                                extra_headers.push((header_name.to_string(), safe_val));
+                            }
+                        }
+                    }
                     let mut resp_body = Vec::new();
                     let _ = resp
                         .into_reader()
                         .take(MAX_API_RESP_BYTES)
                         .read_to_end(&mut resp_body);
-                    write_response(
+                    write_response_with_headers(
                         &mut write_stream,
                         status,
                         &safe_reason,
                         &resp_ct,
+                        &extra_headers,
+                        false,
                         &resp_body,
                         method == "HEAD",
                     );
                 }
-                Err(ureq::Error::Transport(_)) => {
+                Err(ureq::Error::Transport(err)) => {
+                    eprintln!("[nightcord-loopback] /api proxy transport error ({target}): {err}");
                     write_response(
                         &mut write_stream,
                         503,
