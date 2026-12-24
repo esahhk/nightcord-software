@@ -421,7 +421,16 @@ final class NightcordWebCacheManager {
               sha256Hex(data) == expectedSha else {
             return nil
         }
-        return (data, NightcordWebCacheManager.mimeType(for: assetKey))
+        let mime = NightcordWebCacheManager.mimeType(for: assetKey)
+        if mime.hasPrefix("text/css") {
+            if #available(iOS 15.4, *) {
+                return (data, mime)
+            } else if let cssText = String(data: data, encoding: .utf8) {
+                let adapted = NightcordWebCacheManager.adaptCssForLegacyWebKit(cssText)
+                return (Data(adapted.utf8), mime)
+            }
+        }
+        return (data, mime)
     }
 
     // MARK: - Private Storage & Verification
@@ -924,6 +933,144 @@ final class NightcordWebCacheManager {
         if lower.hasSuffix(".json") { return "application/json; charset=utf-8" }
         if lower.hasSuffix(".txt") { return "text/plain; charset=utf-8" }
         return "application/octet-stream"
+    }
+
+    static func adaptCssForLegacyWebKit(_ css: String) -> String {
+        if css.isEmpty {
+            return css
+        }
+        var out = unwrapCssAtLayers(css)
+        out = out.replacingOccurrences(
+            of: "(\\b[0-9]+(?:\\.[0-9]+)?)(?:dvh|svh|lvh)\\b",
+            with: "$1vh",
+            options: .regularExpression
+        )
+        return out
+    }
+
+    private static func unwrapCssAtLayers(_ css: String) -> String {
+        let bytes = Array(css.utf8)
+        let n = bytes.count
+        var out: [UInt8] = []
+        out.reserveCapacity(n)
+        var layerBraceStack: [Bool] = []
+        var i = 0
+        var inSingle = false
+        var inDouble = false
+        var inComment = false
+        let layerToken: [UInt8] = Array("@layer".utf8)
+
+        while i < n {
+            let b = bytes[i]
+            if inComment {
+                out.append(b)
+                if b == 0x2A && i + 1 < n && bytes[i + 1] == 0x2F {
+                    out.append(0x2F)
+                    i += 2
+                    inComment = false
+                    continue
+                }
+                i += 1
+                continue
+            }
+            if inSingle {
+                out.append(b)
+                if b == 0x5C && i + 1 < n {
+                    out.append(bytes[i + 1])
+                    i += 2
+                    continue
+                }
+                if b == 0x27 {
+                    inSingle = false
+                }
+                i += 1
+                continue
+            }
+            if inDouble {
+                out.append(b)
+                if b == 0x5C && i + 1 < n {
+                    out.append(bytes[i + 1])
+                    i += 2
+                    continue
+                }
+                if b == 0x22 {
+                    inDouble = false
+                }
+                i += 1
+                continue
+            }
+            if b == 0x2F && i + 1 < n && bytes[i + 1] == 0x2A {
+                inComment = true
+                out.append(0x2F)
+                out.append(0x2A)
+                i += 2
+                continue
+            }
+            if b == 0x27 {
+                inSingle = true
+                out.append(b)
+                i += 1
+                continue
+            }
+            if b == 0x22 {
+                inDouble = true
+                out.append(b)
+                i += 1
+                continue
+            }
+            if b == 0x40 && i + 6 <= n {
+                var matched = true
+                for k in 0..<6 {
+                    let ch = bytes[i + k]
+                    let lower = (ch >= 0x41 && ch <= 0x5A) ? (ch + 32) : ch
+                    if lower != layerToken[k] {
+                        matched = false
+                        break
+                    }
+                }
+                if matched {
+                    let next = i + 6 < n ? bytes[i + 6] : 0
+                    let isWs = next == 0x20 || next == 0x09 || next == 0x0A || next == 0x0D || next == 0x0C
+                    if isWs || next == 0x7B {
+                        var j = i + 6
+                        while j < n {
+                            let jb = bytes[j]
+                            if jb == 0x7B {
+                                layerBraceStack.append(true)
+                                i = j + 1
+                                break
+                            }
+                            if jb == 0x3B {
+                                i = j + 1
+                                break
+                            }
+                            j += 1
+                        }
+                        if j < n && (bytes[j] == 0x7B || bytes[j] == 0x3B) {
+                            continue
+                        }
+                    }
+                }
+            }
+            if b == 0x7B {
+                layerBraceStack.append(false)
+                out.append(b)
+                i += 1
+                continue
+            }
+            if b == 0x7D {
+                if let wasLayer = layerBraceStack.popLast(), wasLayer {
+                    i += 1
+                    continue
+                }
+                out.append(b)
+                i += 1
+                continue
+            }
+            out.append(b)
+            i += 1
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 }
 

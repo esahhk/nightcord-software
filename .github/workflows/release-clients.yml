@@ -597,11 +597,20 @@ jobs:
           TEAM_ID=$(/usr/libexec/PlistBuddy -c 'Print :TeamIdentifier:0' "${PLIST_PROFILE}")
           cp "${PROFILE_PATH}" "${HOME}/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
 
-          SIGNING_IDENTITY=$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/1\)|2\)/ {print $2; exit}')
+          SIGNING_IDENTITY=$(security find-identity -v -p codesigning "${KEYCHAIN_PATH}" | awk -F'"' '/^[[:space:]]*[0-9]+\)/ {print $2; exit}')
+          if [[ -z "${SIGNING_IDENTITY}" ]]; then
+            echo "No valid codesigning identity found in temporary keychain" >&2
+            security find-identity -v -p codesigning "${KEYCHAIN_PATH}" >&2 || true
+            exit 1
+          fi
           if /usr/libexec/PlistBuddy -c 'Print :ProvisionsAllDevices' "${PLIST_PROFILE}" >/dev/null 2>&1; then
             EXPORT_METHOD="enterprise"
           elif /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' "${PLIST_PROFILE}" >/dev/null 2>&1; then
-            EXPORT_METHOD="ad-hoc"
+            if [[ "$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:get-task-allow' "${PLIST_PROFILE}" 2>/dev/null || echo 'false')" == "true" ]]; then
+              EXPORT_METHOD="development"
+            else
+              EXPORT_METHOD="ad-hoc"
+            fi
           else
             EXPORT_METHOD="app-store"
           fi
@@ -644,6 +653,8 @@ jobs:
             exit 1
           fi
           cp "${IPA_SRC}" "${DIST_DIR}/Nightcord-v${VER}-ios.ipa"
+          unzip -t "${DIST_DIR}/Nightcord-v${VER}-ios.ipa" >/dev/null
+          echo "Verified signed IPA (${EXPORT_METHOD}): ${DIST_DIR}/Nightcord-v${VER}-ios.ipa"
 
       - name: Cleanup temporary iOS signing credentials
         if: always() && steps.ios_meta.outputs.has_signing == 'true'
@@ -651,7 +662,7 @@ jobs:
           rm -f "${RUNNER_TEMP}/nightcord-ios.p12" "${RUNNER_TEMP}/nightcord.mobileprovision" "${RUNNER_TEMP}/profile.plist" "${RUNNER_TEMP}/ExportOptions.plist"
           security delete-keychain "${RUNNER_TEMP}/nightcord-ios.keychain-db" 2>/dev/null || true
 
-      - name: Build unsigned iOS IPA (fallback when Apple signing secrets are absent)
+      - name: Build ad-hoc signed iOS IPA (fallback when Apple signing secrets are absent)
         if: steps.ios_meta.outputs.has_signing != 'true'
         working-directory: clients/ios/ios/App
         env:
@@ -682,7 +693,65 @@ jobs:
           rm -rf "${STAGE}"
           mkdir -p "${STAGE}/Payload" "${DIST_DIR}"
           cp -R "${APP_DIR}" "${STAGE}/Payload/App.app"
-          ditto -c -k --sequesterRsrc --keepParent "${STAGE}/Payload" "${DIST_DIR}/Nightcord-v${VER}-ios.ipa"
+          TARGET_APP="${STAGE}/Payload/App.app"
+
+          # Ensure clean metadata & executable permissions before signing so third-party signers accept the IPA.
+          xattr -cr "${TARGET_APP}"
+          EXEC_NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${TARGET_APP}/Info.plist")
+          if [[ -z "${EXEC_NAME}" || ! -f "${TARGET_APP}/${EXEC_NAME}" ]]; then
+            echo "App executable missing in bundle: ${EXEC_NAME:-<empty>}" >&2
+            exit 1
+          fi
+          chmod +x "${TARGET_APP}/${EXEC_NAME}"
+
+          # Ad-hoc sign nested dylibs/frameworks first (LC_CODE_SIGNATURE + _CodeSignature required by ESign/AltStore/Sideloadly/zsign).
+          if [[ -d "${TARGET_APP}/Frameworks" ]]; then
+            while IFS= read -r -d '' dylib; do
+              chmod +x "${dylib}" || true
+              codesign --force --sign - --timestamp=none "${dylib}"
+            done < <(find "${TARGET_APP}/Frameworks" -type f -name '*.dylib' -print0)
+
+            while IFS= read -r -d '' fw; do
+              FW_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${fw}/Info.plist" 2>/dev/null || true)
+              if [[ -n "${FW_EXEC}" && -f "${fw}/${FW_EXEC}" ]]; then
+                chmod +x "${fw}/${FW_EXEC}"
+              fi
+              codesign --force --sign - --timestamp=none "${fw}"
+            done < <(find "${TARGET_APP}/Frameworks" -depth -type d -name '*.framework' -print0)
+          fi
+
+          # Sign any nested app extensions / plugins before the main app bundle.
+          if [[ -d "${TARGET_APP}/PlugIns" ]]; then
+            while IFS= read -r -d '' ext; do
+              codesign --force --sign - --timestamp=none "${ext}"
+            done < <(find "${TARGET_APP}/PlugIns" -depth -type d -name '*.appex' -print0)
+          fi
+
+          codesign --force --sign - --timestamp=none "${TARGET_APP}"
+          codesign --verify --deep --strict --verbose=2 "${TARGET_APP}"
+
+          OUT_IPA="${DIST_DIR}/Nightcord-v${VER}-ios.ipa"
+          rm -f "${OUT_IPA}"
+          # Package with standard zip (avoid ditto --sequesterRsrc injecting __MACOSX/ entries that break IPA signers).
+          (cd "${STAGE}" && zip -qry "${OUT_IPA}" Payload)
+          unzip -t "${OUT_IPA}" >/dev/null
+          if ! unzip -Z1 "${OUT_IPA}" | grep -qx 'Payload/App.app/Info.plist'; then
+            echo "IPA missing Payload/App.app/Info.plist" >&2
+            exit 1
+          fi
+          if ! unzip -Z1 "${OUT_IPA}" | grep -qx 'Payload/App.app/_CodeSignature/CodeResources'; then
+            echo "IPA missing Payload/App.app/_CodeSignature/CodeResources" >&2
+            exit 1
+          fi
+          if ! unzip -Z1 "${OUT_IPA}" | grep -qx "Payload/App.app/${EXEC_NAME}"; then
+            echo "IPA missing Payload/App.app/${EXEC_NAME}" >&2
+            exit 1
+          fi
+          if unzip -Z1 "${OUT_IPA}" | grep -q '^__MACOSX/'; then
+            echo "IPA unexpectedly contains __MACOSX/ metadata" >&2
+            exit 1
+          fi
+          echo "Verified ad-hoc signed IPA: ${OUT_IPA}"
 
       - name: Upload iOS Release artifact
         uses: actions/upload-artifact@v7

@@ -1259,13 +1259,14 @@ public class NightcordAppUpdater {
                         int firstRead = -1;
                         if (!appendMode) {
                             firstRead = in.read(buf);
-                            if (firstRead > 0) {
-                                int headLen = Math.min(firstRead, 256);
-                                byte[] head = new byte[headLen];
-                                System.arraycopy(buf, 0, head, 0, headLen);
-                                if (looksLikeHtmlPayload(head)) {
-                                    throw new HtmlPayloadException("下载源返回网页 HTML 回退页面而非 APK 安装包");
-                                }
+                            if (firstRead <= 0) {
+                                throw new IOException("下载源返回空响应体");
+                            }
+                            int headLen = Math.min(firstRead, 256);
+                            byte[] head = new byte[headLen];
+                            System.arraycopy(buf, 0, head, 0, headLen);
+                            if (looksLikeHtmlPayload(head)) {
+                                throw new HtmlPayloadException("下载源返回网页 HTML 回退页面而非 APK 安装包");
                             }
                         }
                         try (OutputStream out = new BufferedOutputStream(new FileOutputStream(partFile, appendMode), 65536)) {

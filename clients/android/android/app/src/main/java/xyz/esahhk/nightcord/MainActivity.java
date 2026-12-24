@@ -239,11 +239,6 @@ public class MainActivity extends BridgeActivity {
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
-        webView.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
-            if (scrollX != 0 || scrollY != 0) {
-                v.scrollTo(0, 0);
-            }
-        });
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -330,7 +325,6 @@ public class MainActivity extends BridgeActivity {
         if (webView == null) {
             return;
         }
-        webView.scrollTo(0, 0);
         if (isWebViewCurrentlyOnTrustedOrigin()) {
             webView.evaluateJavascript(
                 "window.__ncRecoverSelectViewport&&window.__ncRecoverSelectViewport();",
@@ -803,8 +797,18 @@ public class MainActivity extends BridgeActivity {
         btnRow.addView(updateBtn, updateLp);
         root.addView(btnRow, btnRowLp);
 
+        ScrollView dialogScroll = new ScrollView(this);
+        dialogScroll.setFillViewport(true);
+        dialogScroll.addView(
+            root,
+            new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        );
+
         AlertDialog dialog = new AlertDialog.Builder(this, R.style.NightcordPlatformAlertDialog)
-            .setView(root)
+            .setView(dialogScroll)
             .setCancelable(!result.mandatory)
             .create();
         dialog.setCanceledOnTouchOutside(!result.mandatory);
@@ -2387,6 +2391,43 @@ public class MainActivity extends BridgeActivity {
             "window.setTimeout(function(){triggerFormSubmitOnce(el);},0);" +
             "}" +
             "},true);" +
+            "var supportsDvh=false;" +
+            "try{supportsDvh=!!(window.CSS&&typeof CSS.supports==='function'&&CSS.supports('height','100dvh'));}catch(e){}" +
+            "var rootStyle=document.documentElement&&document.documentElement.style;" +
+            "var rawSetProp=rootStyle&&rootStyle.setProperty?rootStyle.setProperty.bind(rootStyle):null;" +
+            "function safeAppHeightValue(val){" +
+            "if(supportsDvh){return val;}" +
+            "var s=String(val==null?'':val).trim().toLowerCase();" +
+            "if(s.indexOf('dvh')>=0||s.indexOf('svh')>=0||s.indexOf('lvh')>=0){return Math.max(window.innerHeight||0,document.documentElement.clientHeight||0)+'px';}" +
+            "return val;" +
+            "}" +
+            "function applySafeAppHeight(val){" +
+            "if(!rootStyle||!rawSetProp){return;}" +
+            "try{rawSetProp('--nc-app-height',safeAppHeightValue(val));}catch(e){}" +
+            "}" +
+            "if(!supportsDvh&&rootStyle&&rawSetProp){" +
+            "try{" +
+            "rootStyle.setProperty=function(prop,val,prio){" +
+            "if(prop==='--nc-app-height'){val=safeAppHeightValue(val);}" +
+            "return rawSetProp(prop,val,prio);" +
+            "};" +
+            "applySafeAppHeight('100dvh');" +
+            "window.addEventListener('resize',function(){" +
+            "var ae=document.activeElement;" +
+            "var isText=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);" +
+            "if(!isText){applySafeAppHeight('100dvh');}" +
+            "},{passive:true});" +
+            "window.addEventListener('orientationchange',function(){" +
+            "window.setTimeout(function(){applySafeAppHeight('100dvh');},120);" +
+            "},{passive:true});" +
+            "}catch(e){}" +
+            "}" +
+            "window.__ncLastSelectAt=0;" +
+            "function markSelectActive(ev){if(ev&&ev.target&&ev.target.tagName==='SELECT'){window.__ncLastSelectAt=Date.now();}}" +
+            "document.addEventListener('touchstart',markSelectActive,true);" +
+            "document.addEventListener('mousedown',markSelectActive,true);" +
+            "document.addEventListener('pointerdown',markSelectActive,true);" +
+            "document.addEventListener('focusin',markSelectActive,true);" +
             "function resetDocScroll(){" +
             "try{" +
             "if(window.scrollX!==0||window.scrollY!==0){window.scrollTo(0,0);}" +
@@ -2399,29 +2440,30 @@ public class MainActivity extends BridgeActivity {
             "}catch(e){}" +
             "}" +
             "function recoverSelectViewport(){" +
-            "resetDocScroll();" +
+            "var recentSelect=window.__ncLastSelectAt&&(Date.now()-window.__ncLastSelectAt)<1200;" +
             "var ae=document.activeElement;" +
-            "if(ae&&ae.tagName==='SELECT'){try{ae.blur();}catch(e){}}" +
+            "var selectFocused=ae&&ae.tagName==='SELECT';" +
+            "if(selectFocused){try{ae.blur();}catch(e){}}" +
+            "if(recentSelect||selectFocused){resetDocScroll();}" +
             "ae=document.activeElement;" +
             "var isText=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);" +
-            "if(!isText){" +
+            "if(!isText&&rootStyle){" +
             "try{" +
-            "document.documentElement.style.setProperty('--nc-app-height','100dvh');" +
-            "document.documentElement.style.setProperty('--nc-app-offset-top','0px');" +
+            "applySafeAppHeight('100dvh');" +
+            "rootStyle.setProperty('--nc-app-offset-top','0px');" +
             "}catch(e){}" +
             "}" +
-            "try{window.dispatchEvent(new Event('resize'));}catch(e){}" +
+            "if(recentSelect||selectFocused){try{window.dispatchEvent(new Event('resize'));}catch(e){}}" +
             "}" +
             "window.__ncRecoverSelectViewport=recoverSelectViewport;" +
             "document.addEventListener('change',function(ev){" +
-            "if(ev.target&&ev.target.tagName==='SELECT'){window.setTimeout(recoverSelectViewport,20);}" +
+            "if(ev.target&&ev.target.tagName==='SELECT'){window.__ncLastSelectAt=Date.now();window.setTimeout(recoverSelectViewport,20);}" +
             "},true);" +
             "document.addEventListener('blur',function(ev){" +
-            "if(ev.target&&ev.target.tagName==='SELECT'){window.setTimeout(resetDocScroll,10);}" +
+            "if(ev.target&&ev.target.tagName==='SELECT'){window.__ncLastSelectAt=Date.now();window.setTimeout(resetDocScroll,10);}" +
             "},true);" +
             "window.addEventListener('scroll',function(){" +
-            "var ae=document.activeElement;" +
-            "if(!ae||ae.tagName==='SELECT'||ae===document.body||ae===document.documentElement){resetDocScroll();}" +
+            "if(window.__ncLastSelectAt&&(Date.now()-window.__ncLastSelectAt)<800){resetDocScroll();}" +
             "},{passive:true});" +
             "syncAllComposers();" +
             "if(typeof MutationObserver==='function'){" +

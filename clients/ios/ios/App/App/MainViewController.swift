@@ -251,18 +251,45 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
         card.layer.shadowOffset = CGSize(width: 0, height: 14)
         card.layer.shadowRadius = 24
         card.translatesAutoresizingMaskIntoConstraints = false
-        overlay.addSubview(card)
+        let scrollView = UIScrollView()
+        scrollView.showsVerticalScrollIndicator = true
+        scrollView.alwaysBounceVertical = false
+        scrollView.translatesAutoresizingMaskIntoConstraints = false
+        overlay.addSubview(scrollView)
+
+        let scrollContent = UIView()
+        scrollContent.translatesAutoresizingMaskIntoConstraints = false
+        scrollView.addSubview(scrollContent)
+        scrollContent.addSubview(card)
 
         let cardWidth = card.widthAnchor.constraint(lessThanOrEqualToConstant: 360)
         cardWidth.priority = .required
         let idealWidth = card.widthAnchor.constraint(equalToConstant: 344)
         idealWidth.priority = .defaultHigh
+        let minContentHeight = scrollContent.heightAnchor.constraint(greaterThanOrEqualTo: scrollView.frameLayoutGuide.heightAnchor)
+        minContentHeight.priority = .defaultHigh
+        let cardCenterY = card.centerYAnchor.constraint(equalTo: scrollContent.centerYAnchor)
+        cardCenterY.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
-            card.centerXAnchor.constraint(equalTo: overlay.centerXAnchor),
-            card.centerYAnchor.constraint(equalTo: overlay.centerYAnchor, constant: 8),
-            card.leadingAnchor.constraint(greaterThanOrEqualTo: overlay.leadingAnchor, constant: 20),
-            card.trailingAnchor.constraint(lessThanOrEqualTo: overlay.trailingAnchor, constant: -20),
+            scrollView.topAnchor.constraint(equalTo: divider.bottomAnchor),
+            scrollView.leadingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.leadingAnchor),
+            scrollView.trailingAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.trailingAnchor),
+            scrollView.bottomAnchor.constraint(equalTo: overlay.safeAreaLayoutGuide.bottomAnchor),
+
+            scrollContent.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            scrollContent.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+            scrollContent.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+            scrollContent.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+            scrollContent.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+            minContentHeight,
+
+            card.centerXAnchor.constraint(equalTo: scrollContent.centerXAnchor),
+            cardCenterY,
+            card.topAnchor.constraint(greaterThanOrEqualTo: scrollContent.topAnchor, constant: 16),
+            card.bottomAnchor.constraint(lessThanOrEqualTo: scrollContent.bottomAnchor, constant: -16),
+            card.leadingAnchor.constraint(greaterThanOrEqualTo: scrollContent.leadingAnchor, constant: 20),
+            card.trailingAnchor.constraint(lessThanOrEqualTo: scrollContent.trailingAnchor, constant: -20),
             cardWidth,
             idealWidth,
         ])
@@ -853,6 +880,34 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
             }else if(el.hasAttribute('enterkeyhint')){
               el.removeAttribute('enterkeyhint');
             }
+          }
+          var supportsDvh=false;
+          try{supportsDvh=!!(window.CSS&&typeof CSS.supports==='function'&&CSS.supports('height','100dvh'));}catch(e){}
+          if(!supportsDvh&&document.documentElement&&document.documentElement.style&&document.documentElement.style.setProperty){
+            try{
+              var rootStyle=document.documentElement.style;
+              var rawSetProp=rootStyle.setProperty.bind(rootStyle);
+              var safeVal=function(v){
+                var s=String(v==null?'':v).trim().toLowerCase();
+                if(s.indexOf('dvh')>=0||s.indexOf('svh')>=0||s.indexOf('lvh')>=0){
+                  return Math.max(window.innerHeight||0,document.documentElement.clientHeight||0)+'px';
+                }
+                return v;
+              };
+              rootStyle.setProperty=function(prop,val,prio){
+                if(prop==='--nc-app-height'){val=safeVal(val);}
+                return rawSetProp(prop,val,prio);
+              };
+              rawSetProp('--nc-app-height',safeVal('100dvh'));
+              window.addEventListener('resize',function(){
+                var ae=document.activeElement;
+                var isText=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);
+                if(!isText){rawSetProp('--nc-app-height',safeVal('100dvh'));}
+              },{passive:true});
+              window.addEventListener('orientationchange',function(){
+                window.setTimeout(function(){rawSetProp('--nc-app-height',safeVal('100dvh'));},120);
+              },{passive:true});
+            }catch(e){}
           }
           function syncAll(){
             try{

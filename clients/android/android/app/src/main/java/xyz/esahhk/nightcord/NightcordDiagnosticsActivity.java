@@ -1,5 +1,6 @@
 package xyz.esahhk.nightcord;
 
+import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -16,6 +17,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -210,7 +212,17 @@ public class NightcordDiagnosticsActivity extends AppCompatActivity {
         });
         actionRow.addView(clearBtn, makeActionLp(dp(6)));
 
-        statusBox.addView(actionRow);
+        HorizontalScrollView actionScroll = new HorizontalScrollView(this);
+        actionScroll.setHorizontalScrollBarEnabled(false);
+        actionScroll.setFillViewport(false);
+        actionScroll.addView(
+            actionRow,
+            new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        );
+        statusBox.addView(actionScroll);
         root.addView(statusBox, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // Tabs row
@@ -326,7 +338,17 @@ public class NightcordDiagnosticsActivity extends AppCompatActivity {
             renderBody();
         });
         filterRow.addView(sortBtn, makeActionLp(dp(6)));
-        contentContainer.addView(filterRow);
+        HorizontalScrollView filterScroll = new HorizontalScrollView(this);
+        filterScroll.setHorizontalScrollBarEnabled(false);
+        filterScroll.setFillViewport(false);
+        filterScroll.addView(
+            filterRow,
+            new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        );
+        contentContainer.addView(filterScroll);
 
         List<JSONObject> errors = diagnostics.getErrors(severityFilter, newestFirst);
         if (errors.isEmpty()) {
@@ -430,7 +452,17 @@ public class NightcordDiagnosticsActivity extends AppCompatActivity {
         expJson.setOnClickListener(v -> launchExportFile("nightcord-error.json", "application/json", diagnostics.buildFullDiagnosticsReportJson(versionInventory, err)));
         topBtns.addView(expJson, makeActionLp(dp(6)));
 
-        contentContainer.addView(topBtns);
+        HorizontalScrollView topBtnsScroll = new HorizontalScrollView(this);
+        topBtnsScroll.setHorizontalScrollBarEnabled(false);
+        topBtnsScroll.setFillViewport(false);
+        topBtnsScroll.addView(
+            topBtns,
+            new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        );
+        contentContainer.addView(topBtnsScroll);
 
         LinearLayout card = makeCardLayout();
         addDetailRow(card, "错误标题", err.optString("title", ""));
@@ -614,7 +646,10 @@ public class NightcordDiagnosticsActivity extends AppCompatActivity {
     private Button makeSmallActionButton(String text) {
         Button btn = makePillButton(text, "#51476A", "#7D7694");
         btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
-        btn.setPadding(dp(8), 0, dp(8), 0);
+        btn.setSingleLine(true);
+        btn.setMinWidth(0);
+        btn.setMinimumWidth(0);
+        btn.setPadding(dp(11), 0, dp(11), 0);
         return btn;
     }
 
@@ -628,9 +663,8 @@ public class NightcordDiagnosticsActivity extends AppCompatActivity {
 
     private LinearLayout.LayoutParams makeActionLp(int leftMargin) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            0,
-            dp(32),
-            1f
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            dp(34)
         );
         lp.leftMargin = leftMargin;
         return lp;
@@ -667,11 +701,16 @@ public class NightcordDiagnosticsActivity extends AppCompatActivity {
 
     private void launchExportFile(String filename, String mimeType, String content) {
         pendingExportContent = content;
-        Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-        intent.addCategory(Intent.CATEGORY_OPENABLE);
-        intent.setType(mimeType);
-        intent.putExtra(Intent.EXTRA_TITLE, filename);
-        exportSafLauncher.launch(intent);
+        try {
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType(mimeType);
+            intent.putExtra(Intent.EXTRA_TITLE, filename);
+            exportSafLauncher.launch(intent);
+        } catch (ActivityNotFoundException e) {
+            pendingExportContent = "";
+            Toast.makeText(this, "未找到可用的文件保存应用，请使用复制功能", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private int dp(int v) {

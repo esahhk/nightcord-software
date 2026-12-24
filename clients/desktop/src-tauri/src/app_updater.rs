@@ -994,6 +994,45 @@ where
             ));
         }
 
+        let mut reader = resp.into_reader();
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded = start_offset;
+        let mut last_reported_pct = if content_len > 0 && start_offset > 0 {
+            ((start_offset.saturating_mul(90)) / content_len).min(90) as u32
+        } else {
+            0u32
+        };
+
+        let first_chunk_len = if append_mode {
+            0usize
+        } else {
+            let n = match reader.read(&mut buf) {
+                Ok(0) => {
+                    return Err((
+                        format!("下载源返回空响应体 ({source_label})"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        true,
+                    ));
+                }
+                Ok(n) => n,
+                Err(e) => {
+                    return Err((
+                        format!("读取安装包首包失败 ({source_label}): {e}"),
+                        "APP_UPDATE_DOWNLOAD_FAILED",
+                        true,
+                    ));
+                }
+            };
+            if looks_like_html_payload(&buf[..n], None) {
+                return Err((
+                    format!("下载内容为 HTML 兜底页面而非安装包 ({source_label})"),
+                    "APP_UPDATE_DOWNLOAD_FAILED",
+                    false,
+                ));
+            }
+            n
+        };
+
         let mut out_file = if append_mode {
             OpenOptions::new()
                 .create(true)
@@ -1016,15 +1055,40 @@ where
             })?
         };
 
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; 64 * 1024];
-        let mut downloaded = start_offset;
-        let mut last_reported_pct = if content_len > 0 && start_offset > 0 {
-            ((start_offset.saturating_mul(90)) / content_len).min(90) as u32
-        } else {
-            0u32
-        };
-        let mut checked_first_chunk = append_mode;
+        if first_chunk_len > 0 {
+            downloaded += first_chunk_len as u64;
+            if downloaded > MAX_INSTALLER_BYTES {
+                drop(out_file);
+                let _ = fs::remove_file(tmp_path);
+                let _ = fs::remove_file(meta_path);
+                return Err((
+                    "下载数据超过 512MB 上限，已中止".to_string(),
+                    "APP_UPDATE_DOWNLOAD_FAILED",
+                    false,
+                ));
+            }
+            if let Err(e) = out_file.write_all(&buf[..first_chunk_len]) {
+                let _ = out_file.flush();
+                return Err((
+                    format!("写入安装包失败: {e}"),
+                    "APP_UPDATE_DOWNLOAD_FAILED",
+                    false,
+                ));
+            }
+            if content_len > 0 {
+                let pct = ((downloaded.saturating_mul(90)) / content_len).min(90) as u32;
+                if pct > last_reported_pct {
+                    last_reported_pct = pct;
+                    let mb_done = downloaded as f64 / (1024.0 * 1024.0);
+                    let mb_total = content_len as f64 / (1024.0 * 1024.0);
+                    on_progress(
+                        "downloading",
+                        pct,
+                        &format!("正在从{source_label}下载 ({mb_done:.1} / {mb_total:.1} MB)…"),
+                    );
+                }
+            }
+        }
 
         loop {
             let n = match reader.read(&mut buf) {
@@ -1041,19 +1105,6 @@ where
                     ));
                 }
             };
-            if !checked_first_chunk {
-                checked_first_chunk = true;
-                if looks_like_html_payload(&buf[..n], None) {
-                    drop(out_file);
-                    let _ = fs::remove_file(tmp_path);
-                    let _ = fs::remove_file(meta_path);
-                    return Err((
-                        format!("下载内容为 HTML 兜底页面而非安装包 ({source_label})"),
-                        "APP_UPDATE_DOWNLOAD_FAILED",
-                        false,
-                    ));
-                }
-            }
             downloaded += n as u64;
             if downloaded > MAX_INSTALLER_BYTES {
                 drop(out_file);
