@@ -1105,6 +1105,7 @@ final class NightcordLoopbackServer {
     }
 
     private let cacheManager: NightcordWebCacheManager
+    private let extraReadOnlyProxyPaths: Set<String>
     private let stateLock = NSLock()
     private var listenFd: Int32 = -1
     private var boundPort: UInt16 = 0
@@ -1117,8 +1118,9 @@ final class NightcordLoopbackServer {
         return boundPort
     }
 
-    init(cacheManager: NightcordWebCacheManager) {
+    init(cacheManager: NightcordWebCacheManager, extraReadOnlyProxyPaths: Set<String> = []) {
         self.cacheManager = cacheManager
+        self.extraReadOnlyProxyPaths = extraReadOnlyProxyPaths
     }
 
     deinit {
@@ -1343,7 +1345,8 @@ final class NightcordLoopbackServer {
         }
 
         let pathOnly = target.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "/"
-        if pathOnly == "/api" || pathOnly.hasPrefix("/api/") {
+        if pathOnly == "/api" || pathOnly.hasPrefix("/api/")
+            || ((pathOnly == "/version.json" || extraReadOnlyProxyPaths.contains(pathOnly)) && (method == "GET" || method == "HEAD")) {
             proxyApiRequest(clientFd: clientFd, method: method, target: target, headers: reqHeaders, body: bodyData)
             return
         }

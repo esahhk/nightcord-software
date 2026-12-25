@@ -978,6 +978,7 @@ public class MainActivity extends BridgeActivity {
         if (!syncInFlight.compareAndSet(false, true)) {
             return;
         }
+        failoverUsedThisAttempt.set(false);
         mainHandler.removeCallbacks(startupTimeoutRunnable);
         lastBootErrorId = "";
         mainHandler.post(() -> {
@@ -2465,6 +2466,19 @@ public class MainActivity extends BridgeActivity {
             "window.addEventListener('scroll',function(){" +
             "if(window.__ncLastSelectAt&&(Date.now()-window.__ncLastSelectAt)<800){resetDocScroll();}" +
             "},{passive:true});" +
+            "document.addEventListener('click',function(ev){" +
+            "try{" +
+            "var btn=ev.target&&ev.target.closest?ev.target.closest('button[data-action=\"dropdown-version-upgrade\"]'):null;" +
+            "if(!btn||typeof window.__nightcordTriggerWebUpdate!=='function'){return;}" +
+            "var now=Date.now();" +
+            "if(window.__ncLastWebSyncAt&&(now-window.__ncLastWebSyncAt)<1000){ev.preventDefault();ev.stopPropagation();if(typeof ev.stopImmediatePropagation==='function'){ev.stopImmediatePropagation();}return;}" +
+            "window.__ncLastWebSyncAt=now;" +
+            "ev.preventDefault();" +
+            "ev.stopPropagation();" +
+            "if(typeof ev.stopImmediatePropagation==='function'){ev.stopImmediatePropagation();}" +
+            "window.__nightcordTriggerWebUpdate();" +
+            "}catch(e){}" +
+            "},true);" +
             "syncAllComposers();" +
             "if(typeof MutationObserver==='function'){" +
             "var obs=new MutationObserver(function(){syncAllComposers();});" +
@@ -3027,6 +3041,7 @@ public class MainActivity extends BridgeActivity {
             "try{diag.reportWebError(TOKEN,safeStr(type),safeStr(sev),safeStr(mod),safeStr(title),safeStr(msg),safeStr(loc),safeStr(stack),safeStr(url),Number(httpStatus)||0);}catch(e){}" +
             "}" +
             "window.__nightcordOpenDiagnostics=function(){try{diag.openDiagnostics(TOKEN);}catch(e){}};" +
+            "window.__nightcordTriggerWebUpdate=function(){try{diag.triggerWebCacheSync(TOKEN);}catch(e){}};" +
             "window.__ncReportReactError=function(err,info){" +
             "var m=safeStr(err&&err.message?err.message:err);" +
             "var s=safeStr((err&&err.stack?err.stack:'')+(info&&info.componentStack?'\\n'+info.componentStack:''));" +
@@ -3141,6 +3156,14 @@ public class MainActivity extends BridgeActivity {
                 return;
             }
             mainHandler.post(() -> openDiagnosticsActivity(lastBootErrorId));
+        }
+
+        @JavascriptInterface
+        public void triggerWebCacheSync(String token) {
+            if (!authorize(token)) {
+                return;
+            }
+            mainHandler.post(MainActivity.this::startCacheSync);
         }
     }
 }

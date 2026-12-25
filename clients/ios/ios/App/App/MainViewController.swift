@@ -13,7 +13,14 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
 
     private let cacheManager = NightcordWebCacheManager()
     private let appUpdater = NightcordAppUpdater()
-    private lazy var loopbackServer = NightcordLoopbackServer(cacheManager: cacheManager)
+    private lazy var loopbackServer = NightcordLoopbackServer(
+        cacheManager: cacheManager,
+        extraReadOnlyProxyPaths: [
+            "/app/version.json",
+            "/app/update.json",
+            "/app/releases/catalog.json",
+        ]
+    )
     private let syncQueue = DispatchQueue(label: "xyz.esahhk.nightcord.sync", qos: .userInitiated)
     private let downloadQueue = DispatchQueue(label: "xyz.esahhk.nightcord.download")
 
@@ -65,6 +72,7 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
             webView.backgroundColor = chromeColor
             webView.scrollView.backgroundColor = chromeColor
             webView.configuration.userContentController.add(self, name: "nightcordDownload")
+            webView.configuration.userContentController.add(self, name: "nightcordWebSync")
             let proxy = NightcordWebViewDelegateProxy(owner: self, originalDelegate: originalDelegationHandler)
             self.delegateProxy = proxy
             webView.navigationDelegate = proxy
@@ -862,6 +870,7 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
     fileprivate func injectShimsIntoWebView(_ webView: WKWebView) {
         injectIosInputCompatShim(webView)
         injectIosBlobDownloadShim(webView)
+        injectIosWebSyncShim(webView)
     }
 
     private func injectIosInputCompatShim(_ webView: WKWebView) {
@@ -1039,9 +1048,60 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
+    private func injectIosWebSyncShim(_ webView: WKWebView) {
+        guard let tokenData = try? JSONSerialization.data(withJSONObject: [bridgeToken]),
+              let tokenArr = String(data: tokenData, encoding: .utf8) else {
+            return
+        }
+        let quotedTokenExpr = "\(tokenArr)[0]"
+        let js = """
+        (function(){
+          if(window.__ncIosWebSyncShimInstalled){return;}
+          window.__ncIosWebSyncShimInstalled=true;
+          var handler=window.webkit&&window.webkit.messageHandlers&&window.webkit.messageHandlers.nightcordWebSync;
+          if(!handler){return;}
+          var TOKEN=\(quotedTokenExpr);
+          document.addEventListener('click',function(ev){
+            try{
+              var btn=ev.target&&ev.target.closest?ev.target.closest('button[data-action="dropdown-version-upgrade"]'):null;
+              if(!btn){return;}
+              var now=Date.now();
+              if(window.__ncLastWebSyncAt&&(now-window.__ncLastWebSyncAt)<1000){
+                ev.preventDefault();
+                ev.stopPropagation();
+                if(typeof ev.stopImmediatePropagation==='function'){ev.stopImmediatePropagation();}
+                return;
+              }
+              window.__ncLastWebSyncAt=now;
+              ev.preventDefault();
+              ev.stopPropagation();
+              if(typeof ev.stopImmediatePropagation==='function'){ev.stopImmediatePropagation();}
+              handler.postMessage({action:'sync',token:TOKEN});
+            }catch(e){}
+          },true);
+        })();
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
+    }
+
     // MARK: - WKScriptMessageHandler (Downloads & File Export)
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
+        if message.name == "nightcordWebSync" {
+            guard isTrustedOriginURL(webView?.url),
+                  let dict = message.body as? [String: Any],
+                  let action = dict["action"] as? String,
+                  action == "sync",
+                  let token = dict["token"] as? String,
+                  constantTimeEquals(token, bridgeToken) else {
+                return
+            }
+            DispatchQueue.main.async { [weak self] in
+                self?.startCacheSync()
+            }
+            return
+        }
+
         guard message.name == "nightcordDownload",
               isTrustedOriginURL(webView?.url),
               let dict = message.body as? [String: Any],

@@ -229,8 +229,22 @@ mod linux_loopback {
             }
         }
 
+        fn is_read_only_upstream_manifest_path(path: &str) -> bool {
+            matches!(
+                path,
+                "/version.json"
+                    | "/app/version.json"
+                    | "/app/update.json"
+                    | "/app/releases/catalog.json"
+            )
+        }
+
         let path_only = target.split('?').next().unwrap_or("/");
-        if path_only == "/api" || path_only.starts_with("/api/") {
+        if path_only == "/api"
+            || path_only.starts_with("/api/")
+            || (is_read_only_upstream_manifest_path(path_only)
+                && (method == "GET" || method == "HEAD"))
+        {
             if !matches!(
                 method.as_str(),
                 "GET" | "HEAD" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS"
@@ -868,6 +882,35 @@ pub fn run() {
             let shared_active_nav = shared_active.clone();
             let sync_flag_nav = sync_in_flight.clone();
 
+            let bootstrap_url: Arc<RwLock<Option<Url>>> = Arc::new(RwLock::new(None));
+            let bootstrap_url_nav = bootstrap_url.clone();
+            let bootstrap_url_init = bootstrap_url.clone();
+
+            let web_sync_shim_js = r#"(function(){
+  if(window.__ncDesktopWebSyncShimInstalled){return;}
+  var host=(window.location&&window.location.hostname||'').toLowerCase();
+  if(host!=='nightcord.esahhk.xyz'&&host!=='127.0.0.1'){return;}
+  window.__ncDesktopWebSyncShimInstalled=true;
+  document.addEventListener('click',function(ev){
+    try{
+      var btn=ev.target&&ev.target.closest?ev.target.closest('button[data-action="dropdown-version-upgrade"]'):null;
+      if(!btn){return;}
+      var now=Date.now();
+      if(window.__ncLastWebSyncAt&&(now-window.__ncLastWebSyncAt)<1000){
+        ev.preventDefault();
+        ev.stopPropagation();
+        if(typeof ev.stopImmediatePropagation==='function'){ev.stopImmediatePropagation();}
+        return;
+      }
+      window.__ncLastWebSyncAt=now;
+      ev.preventDefault();
+      ev.stopPropagation();
+      if(typeof ev.stopImmediatePropagation==='function'){ev.stopImmediatePropagation();}
+      window.location.href=window.location.origin+'/?__nc_sync_web='+now;
+    }catch(e){}
+  },true);
+})();"#;
+
             let window = WebviewWindowBuilder::new(
                 app,
                 "main",
@@ -880,8 +923,17 @@ pub fn run() {
             .decorations(true)
             .theme(Some(Theme::Dark))
             .background_color(Color(0x3E, 0x36, 0x5B, 0xFF))
+            .initialization_script(web_sync_shim_js)
             .on_navigation(move |url| {
                 if is_local_bootstrap_url(url) {
+                    if let Ok(mut saved) = bootstrap_url_nav.write() {
+                        if saved.is_none() {
+                            let mut clean = url.clone();
+                            clean.set_query(None);
+                            clean.set_fragment(None);
+                            *saved = Some(clean);
+                        }
+                    }
                     if url.query().map(|q| q.contains("nc_retry=")).unwrap_or(false) {
                         if let Some(win) = app_handle_nav.get_webview_window("main") {
                             spawn_cache_sync(
@@ -897,6 +949,32 @@ pub fn run() {
                     return true;
                 }
                 if is_trusted_nightcord_url(url) || is_loopback_bundle_url(url, loopback_port) {
+                    if url.query().map(|q| q.contains("__nc_sync_web=")).unwrap_or(false) {
+                        if !sync_flag_nav.load(Ordering::SeqCst) {
+                            if let Some(win) = app_handle_nav.get_webview_window("main") {
+                                #[cfg(target_os = "windows")]
+                                let fallback_boot = "http://tauri.localhost/index.html";
+                                #[cfg(not(target_os = "windows"))]
+                                let fallback_boot = "tauri://localhost/index.html";
+                                let boot_target = bootstrap_url_nav
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| g.clone())
+                                    .or_else(|| Url::parse(fallback_boot).ok());
+                                if let Some(target) = boot_target {
+                                    let _ = win.navigate(target);
+                                }
+                                spawn_cache_sync(
+                                    win,
+                                    cache_root_nav.clone(),
+                                    shared_active_nav.clone(),
+                                    sync_flag_nav.clone(),
+                                    loopback_port,
+                                );
+                            }
+                        }
+                        return false;
+                    }
                     return shared_active_nav
                         .read()
                         .map(|g| g.is_some())
@@ -969,6 +1047,18 @@ pub fn run() {
             .build()?;
 
             attach_webview2_offline_interceptor(&window, shared_active.clone())?;
+            if let Ok(cur_url) = window.url() {
+                if is_local_bootstrap_url(&cur_url) {
+                    if let Ok(mut saved) = bootstrap_url_init.write() {
+                        if saved.is_none() {
+                            let mut clean = cur_url;
+                            clean.set_query(None);
+                            clean.set_fragment(None);
+                            *saved = Some(clean);
+                        }
+                    }
+                }
+            }
             let _ = window.show();
             spawn_app_update_check_once(
                 app.handle().clone(),
