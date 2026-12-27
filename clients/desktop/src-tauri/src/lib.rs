@@ -70,7 +70,9 @@ mod linux_loopback {
             body.len()
         );
         if local_cache_headers {
-            header.push_str("Cache-Control: no-store\r\n");
+            header.push_str("Cache-Control: no-store, no-cache, must-revalidate, max-age=0\r\n");
+            header.push_str("Pragma: no-cache\r\n");
+            header.push_str("Expires: 0\r\n");
             header.push_str("X-Nightcord-Cache: verified-local\r\n");
         }
         for (name, val) in extra_headers {
@@ -457,6 +459,68 @@ fn is_external_browser_url(url: &Url, loopback_port: u16) -> bool {
         && !is_local_bootstrap_url(url)
 }
 
+fn is_external_download_or_manifest_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower == "/app"
+        || lower.starts_with("/app/")
+        || lower == "/version.json"
+        || lower == "/app/version.json"
+        || lower == "/app/update.json"
+    {
+        return true;
+    }
+    [
+        ".apk", ".aab", ".exe", ".msi", ".ipa", ".tar.gz", ".tgz", ".zip", ".dmg", ".deb", ".rpm",
+        ".appimage",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn resolve_external_nightcord_target(url: &Url, loopback_port: u16) -> Option<String> {
+    if is_loopback_bundle_url(url, loopback_port) {
+        if is_external_download_or_manifest_path(url.path()) {
+            let mut out = format!("{}{}", cache::TRUSTED_ORIGIN, url.path());
+            if let Some(q) = url.query() {
+                out.push('?');
+                out.push_str(q);
+            }
+            return Some(out);
+        }
+        return None;
+    }
+    if is_trusted_nightcord_url(url) {
+        if is_external_download_or_manifest_path(url.path()) {
+            return Some(url.as_str().to_string());
+        }
+        return None;
+    }
+    if is_external_browser_url(url, loopback_port) {
+        return Some(url.as_str().to_string());
+    }
+    None
+}
+
+fn sanitize_export_filename(raw: &str) -> std::ffi::OsString {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_start_matches('.').to_string();
+    if trimmed.is_empty() || trimmed.contains("..") {
+        std::ffi::OsString::from("nightcord-export")
+    } else {
+        std::ffi::OsString::from(trimmed)
+    }
+}
+
 fn push_boot_progress(window: &WebviewWindow, progress: cache::SyncProgress) {
     if let Ok(cur) = window.url() {
         if is_local_bootstrap_url(&cur) {
@@ -486,6 +550,13 @@ fn spawn_cache_sync(
     }
 
     std::thread::spawn(move || {
+        // When triggered from live app via win.navigate(boot_url), give the WebView a moment to settle on index.html.
+        for _ in 0..8 {
+            if window.url().map(|u| is_local_bootstrap_url(&u)).unwrap_or(false) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(35));
+        }
         push_boot_progress(
             &window,
             cache::SyncProgress {
@@ -510,13 +581,22 @@ fn spawn_cache_sync(
                 450
             };
             std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+            let cache_bust_q = if outcome.status == cache::SyncStatus::Updated {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis())
+                    .unwrap_or(0);
+                format!("?_nc_boot={ts}")
+            } else {
+                String::new()
+            };
             #[cfg(target_os = "windows")]
-            let target_str = format!("{}/", cache::TRUSTED_ORIGIN);
+            let target_str = format!("{}/{cache_bust_q}", cache::TRUSTED_ORIGIN);
             #[cfg(not(target_os = "windows"))]
             let target_str = if loopback_port > 0 {
-                format!("http://127.0.0.1:{loopback_port}/")
+                format!("http://127.0.0.1:{loopback_port}/{cache_bust_q}")
             } else {
-                format!("{}/", cache::TRUSTED_ORIGIN)
+                format!("{}/{cache_bust_q}", cache::TRUSTED_ORIGIN)
             };
             if let Ok(target) = Url::parse(&target_str) {
                 let _ = window.navigate(target);
@@ -589,8 +669,9 @@ fn present_app_update_window(
         WebviewUrl::App("update.html".into()),
     )
     .title("Nightcord 更新")
-    .inner_size(460.0, 500.0)
-    .resizable(false)
+    .inner_size(480.0, 560.0)
+    .min_inner_size(400.0, 440.0)
+    .resizable(true)
     .decorations(true)
     .theme(Some(Theme::Dark))
     .background_color(Color(0x3E, 0x36, 0x5B, 0xFF))
@@ -828,7 +909,7 @@ fn attach_webview2_offline_interceptor(
 
             if let Some((bytes, content_type)) = cache::resolve_cached_file(&active, &uri) {
                 let headers = HSTRING::from(format!(
-                    "Content-Type: {content_type}\r\nCache-Control: no-store\r\nX-Nightcord-Cache: verified-local"
+                    "Content-Type: {content_type}\r\nCache-Control: no-store, no-cache, must-revalidate, max-age=0\r\nPragma: no-cache\r\nExpires: 0\r\nX-Nightcord-Cache: verified-local"
                 ));
                 let stream = if method.eq_ignore_ascii_case("HEAD") || bytes.is_empty() {
                     None
@@ -891,6 +972,37 @@ pub fn run() {
   var host=(window.location&&window.location.hostname||'').toLowerCase();
   if(host!=='nightcord.esahhk.xyz'&&host!=='127.0.0.1'){return;}
   window.__ncDesktopWebSyncShimInstalled=true;
+  function installDesktopLayoutCompat(){
+    try{
+      if(document.getElementById('nc-desktop-layout-compat')){return;}
+      var st=document.createElement('style');
+      st.id='nc-desktop-layout-compat';
+      st.textContent=
+        '[role="dialog"]>form,[role="dialog"]>div{max-height:calc(var(--nc-app-height,100vh) - 24px)!important;}'+
+        '[data-testid="stage-guide-modal"]>div{display:flex!important;flex-direction:column!important;overflow-y:auto!important;}'+
+        '[role="dialog"] .overflow-y-auto,[role="dialog"] .nc-scroll{min-height:0!important;overscroll-behavior:contain;}';
+      (document.head||document.documentElement).appendChild(st);
+    }catch(e){}
+  }
+  function updateDesktopAppHeight(){
+    try{
+      var h=(window.visualViewport&&window.visualViewport.height)||window.innerHeight;
+      if(h&&h>0){document.documentElement.style.setProperty('--nc-app-height',h+'px');}
+    }catch(e){}
+  }
+  if(document.readyState==='loading'){
+    document.addEventListener('DOMContentLoaded',function(){
+      installDesktopLayoutCompat();
+      updateDesktopAppHeight();
+    },{once:true});
+  }else{
+    installDesktopLayoutCompat();
+    updateDesktopAppHeight();
+  }
+  window.addEventListener('resize',updateDesktopAppHeight,{passive:true});
+  if(window.visualViewport&&window.visualViewport.addEventListener){
+    window.visualViewport.addEventListener('resize',updateDesktopAppHeight,{passive:true});
+  }
   document.addEventListener('click',function(ev){
     try{
       var btn=ev.target&&ev.target.closest?ev.target.closest('button[data-action="dropdown-version-upgrade"]'):null;
@@ -948,6 +1060,10 @@ pub fn run() {
                     }
                     return true;
                 }
+                if let Some(external_url) = resolve_external_nightcord_target(url, loopback_port) {
+                    let _ = open::that_detached(external_url);
+                    return false;
+                }
                 if is_trusted_nightcord_url(url) || is_loopback_bundle_url(url, loopback_port) {
                     if url.query().map(|q| q.contains("__nc_sync_web=")).unwrap_or(false) {
                         if !sync_flag_nav.load(Ordering::SeqCst) {
@@ -1000,13 +1116,17 @@ pub fn run() {
                 false
             })
             .on_new_window(move |url, _features| {
-                if is_external_browser_url(&url, loopback_port) {
-                    let _ = open::that_detached(url.as_str());
+                if let Some(external_url) = resolve_external_nightcord_target(&url, loopback_port) {
+                    let _ = open::that_detached(external_url);
                 }
                 NewWindowResponse::Deny
             })
             .on_download(move |_webview, event| match event {
                 DownloadEvent::Requested { url, destination } => {
+                    if let Some(external_url) = resolve_external_nightcord_target(&url, loopback_port) {
+                        let _ = open::that_detached(external_url);
+                        return false;
+                    }
                     let allowed = url.scheme().eq_ignore_ascii_case("blob")
                         || url.scheme().eq_ignore_ascii_case("data")
                         || is_trusted_nightcord_url(&url)
@@ -1014,14 +1134,17 @@ pub fn run() {
                     if !allowed {
                         return false;
                     }
+                    let raw_name = destination
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("nightcord-export");
+                    let safe_file_name = sanitize_export_filename(raw_name);
                     if !destination.is_absolute() {
                         if let Ok(dl_dir) = app_handle_dl.path().download_dir() {
-                            let file_name = destination
-                                .file_name()
-                                .map(|n| n.to_os_string())
-                                .unwrap_or_else(|| std::ffi::OsString::from("nightcord-export"));
-                            *destination = dl_dir.join(file_name);
+                            *destination = dl_dir.join(safe_file_name);
                         }
+                    } else if let Some(parent) = destination.parent() {
+                        *destination = parent.join(safe_file_name);
                     }
                     if let Some(parent) = destination.parent() {
                         let _ = std::fs::create_dir_all(parent);

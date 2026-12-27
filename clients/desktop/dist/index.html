@@ -5,163 +5,214 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>Nightcord</title>
     <style>
-      * { box-sizing: border-box; }
-      html, body {
+      :root {
+        color-scheme: dark;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
         margin: 0;
         padding: 0;
         width: 100%;
         height: 100%;
         background: #51476a;
-        color: #efebf5;
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans SC", "Noto Sans JP", sans-serif;
+        color: #f3effb;
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+        -webkit-font-smoothing: antialiased;
+        overflow: hidden;
+      }
+      .nc-boot-scroll {
+        width: 100%;
+        height: 100%;
+        overflow-y: auto;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+      }
+      .nc-boot-card {
+        width: 100%;
+        max-width: 380px;
+        background: #3e365b;
+        border: 1px solid rgba(184, 168, 248, 0.28);
+        border-radius: 18px;
+        padding: 24px 22px 22px;
+        box-shadow: 0 20px 56px rgba(16, 12, 28, 0.42);
+        text-align: center;
+        margin: auto;
+      }
+      .nc-boot-icon {
+        width: 64px;
+        height: 64px;
+        margin: 0 auto 14px;
+        border-radius: 16px;
+        background: #51476a;
+        border: 1px solid rgba(184, 168, 248, 0.35);
         display: flex;
         align-items: center;
         justify-content: center;
       }
-      .boot-card {
-        width: min(360px, calc(100vw - 40px));
-        background: #3e365b;
-        border: 1px solid #6b6483;
-        border-radius: 14px;
-        padding: 28px 24px 24px;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        text-align: center;
-        box-shadow: 0 18px 48px rgba(24, 18, 38, 0.45);
-      }
-      .boot-icon {
-        width: 68px;
-        height: 68px;
-        margin-bottom: 14px;
-      }
-      .title {
-        margin: 0 0 6px;
-        font-size: 18px;
+      .nc-boot-title {
+        margin: 0;
+        font-size: 20px;
         font-weight: 700;
-        color: #ffffff;
-        letter-spacing: 0.02em;
+        letter-spacing: 0.2px;
+        color: #f7f4ff;
       }
-      .subtitle {
-        margin: 0 0 18px;
-        font-size: 13px;
-        color: #c5bed4;
-        min-height: 20px;
+      .nc-boot-status {
+        margin: 10px 0 4px;
+        font-size: 13.5px;
         line-height: 1.45;
+        color: #d9d1ee;
       }
-      .progress-track {
+      .nc-boot-detail {
+        margin: 0 0 14px;
+        min-height: 18px;
+        font-size: 12px;
+        color: #b8a8f8;
+      }
+      .nc-progress-track {
+        position: relative;
         width: 100%;
-        height: 6px;
+        height: 7px;
         border-radius: 999px;
-        background: #29203b;
+        background: rgba(255, 255, 255, 0.12);
         overflow: hidden;
       }
-      .progress-bar {
-        width: 32%;
+      .nc-progress-fill {
         height: 100%;
+        width: 28%;
         border-radius: 999px;
-        background: linear-gradient(90deg, #8e4390 0%, #45ddfd 100%);
+        background: linear-gradient(90deg, #9d8bf4, #c9baff);
         transition: width 180ms ease;
       }
-      .progress-bar.indeterminate {
-        animation: ncIndeterminate 1.2s ease-in-out infinite;
+      .nc-progress-fill.indeterminate {
+        position: relative;
+        width: 38%;
+        animation: ncIndeterminate 1.25s ease-in-out infinite;
       }
       @keyframes ncIndeterminate {
-        0% { transform: translateX(-110%); }
-        100% { transform: translateX(340%); }
+        0% {
+          transform: translateX(-110%);
+        }
+        100% {
+          transform: translateX(300%);
+        }
       }
-      .detail {
-        margin-top: 10px;
-        font-size: 12px;
-        color: #a99fc2;
-        min-height: 16px;
-      }
-      .retry-btn {
+      .nc-boot-actions {
         margin-top: 16px;
         display: none;
-        border: 1px solid #7d7694;
-        background: #51476a;
-        color: #ffffff;
+        gap: 10px;
+        justify-content: center;
+      }
+      .nc-boot-actions.visible {
+        display: flex;
+      }
+      .nc-btn {
+        appearance: none;
+        border: 0;
+        border-radius: 10px;
+        padding: 9px 18px;
         font-size: 13px;
         font-weight: 600;
-        padding: 8px 18px;
-        border-radius: 8px;
         cursor: pointer;
+        background: #9d8bf4;
+        color: #1c1630;
+        transition: filter 140ms ease, transform 100ms ease;
       }
-      .retry-btn:hover {
-        background: #6b6483;
-        border-color: #45ddfd;
+      .nc-btn:hover {
+        filter: brightness(1.07);
+      }
+      .nc-btn:active {
+        transform: scale(0.98);
       }
     </style>
   </head>
   <body>
-    <main class="boot-card">
-      <svg class="boot-icon" viewBox="0 0 100 100" aria-hidden="true">
-        <rect x="0" y="0" width="100" height="100" rx="22" ry="22" fill="#8E4390" />
-        <path fill-rule="evenodd" d="M 50 15.5 A 34.5 34.5 0 1 0 50 84.5 A 34.5 34.5 0 1 0 50 15.5 Z M 57.5 19.4 A 26 30.6 0 1 1 57.5 80.6 A 26 30.6 0 1 1 57.5 19.4 Z" fill="#FFFFFF" />
-        <circle cx="49" cy="50" r="4.3" fill="#FFFFFF" />
-        <circle cx="66" cy="50" r="4.3" fill="#FFFFFF" />
-      </svg>
-      <h1 class="title">25時、ナイトコードで。</h1>
-      <p id="boot-status" class="subtitle">正在检查线上版本与资源完整性…</p>
-      <div class="progress-track">
-        <div id="boot-bar" class="progress-bar indeterminate"></div>
-      </div>
-      <div id="boot-detail" class="detail">准备启动 Nightcord</div>
-      <button id="boot-retry" type="button" class="retry-btn" onclick="retryBoot()">重新检查</button>
-    </main>
+    <div class="nc-boot-scroll">
+      <main class="nc-boot-card">
+        <div class="nc-boot-icon" aria-hidden="true">
+          <svg width="36" height="36" viewBox="0 0 36 36" fill="none">
+            <rect width="36" height="36" rx="10" fill="#3E365B" />
+            <path d="M11 26V10l14 16V10" stroke="#C9BAFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+            <circle cx="25" cy="10" r="2.2" fill="#F2EFF9" />
+          </svg>
+        </div>
+        <h1 class="nc-boot-title">Nightcord</h1>
+        <p id="ncStatusText" class="nc-boot-status">正在检查本地离线资源与版本状态…</p>
+        <p id="ncDetailText" class="nc-boot-detail"></p>
+        <div class="nc-progress-track">
+          <div id="ncProgressFill" class="nc-progress-fill indeterminate"></div>
+        </div>
+        <div id="ncBootActions" class="nc-boot-actions">
+          <button id="ncRetryBtn" type="button" class="nc-btn">重试连接</button>
+        </div>
+      </main>
+    </div>
+
     <script>
       (function () {
-        var statusEl = document.getElementById('boot-status');
-        var barEl = document.getElementById('boot-bar');
-        var detailEl = document.getElementById('boot-detail');
-        var retryEl = document.getElementById('boot-retry');
+        var statusEl = document.getElementById('ncStatusText');
+        var detailEl = document.getElementById('ncDetailText');
+        var fillEl = document.getElementById('ncProgressFill');
+        var actionsEl = document.getElementById('ncBootActions');
+        var retryBtn = document.getElementById('ncRetryBtn');
 
-        var LABELS = {
-          checking: '正在检查资源更新…',
-          downloading: '正在下载最新网页资源…',
-          verifying: '正在校验 SHA-256 完整性…',
+        var STATUS_LABELS = {
+          checking: '正在检查本地离线资源与远程版本…',
+          downloading: '正在下载最新网页资源包…',
+          verifying: '正在校验资源包 SHA-256 完整性…',
           updated: '更新完成，正在进入 Nightcord…',
-          using_local: '本地版本已是最新，直接启动…',
-          offline_cached: '当前处于离线状态，已切换本地缓存启动…',
-          update_failed: '资源更新失败，已自动回退上次可用缓存…',
-          first_boot_offline: '首次启动需要联网下载离线资源，请检查网络连接'
+          using_local: '已是最新资源版本，正在启动…',
+          offline_cached: '网络不可用，已切换至本地离线缓存…',
+          update_failed: '资源同步失败，已回退本地已校验缓存…',
+          first_boot_offline: '首次启动需要连接网络同步 Nightcord 网页资源。'
         };
 
         window.__ncSetBootStatus = function (status, progress) {
           var p = progress || {};
-          var text = LABELS[status] || '正在加载 Nightcord…';
-          statusEl.textContent = text;
-          retryEl.style.display = status === 'first_boot_offline' ? 'inline-block' : 'none';
-
-          var pct = typeof p.percent === 'number' ? p.percent : -1;
-          if (pct >= 0 && pct <= 100) {
-            barEl.classList.remove('indeterminate');
-            barEl.style.transform = 'none';
-            barEl.style.width = pct + '%';
-          } else {
-            barEl.style.width = '32%';
-            barEl.classList.add('indeterminate');
-          }
+          var label = STATUS_LABELS[status] || '正在启动 Nightcord…';
+          statusEl.textContent = label;
 
           var parts = [];
           if (p.remoteVersion) {
-            parts.push('版本 ' + p.remoteVersion);
+            parts.push('目标版本 ' + p.remoteVersion);
           }
           if (typeof p.total === 'number' && p.total > 0 && typeof p.completed === 'number') {
-            parts.push(p.completed + ' / ' + p.total);
+            parts.push(p.completed + '/' + p.total + ' 个文件');
           }
-          if (pct >= 0 && pct <= 100) {
-            parts.push(pct + '%');
+          if (typeof p.percent === 'number' && p.percent >= 0) {
+            parts.push(Math.min(100, Math.max(0, Math.round(p.percent))) + '%');
+            fillEl.classList.remove('indeterminate');
+            fillEl.style.width = Math.min(100, Math.max(4, p.percent)) + '%';
+          } else {
+            fillEl.classList.add('indeterminate');
+            fillEl.style.width = '38%';
           }
+
+          if (status === 'first_boot_offline') {
+            fillEl.classList.remove('indeterminate');
+            fillEl.style.width = '0%';
+            actionsEl.classList.add('visible');
+            if (!parts.length) {
+              parts.push('请检查网络或代理设置后点击重试');
+            }
+          } else {
+            actionsEl.classList.remove('visible');
+          }
+
           detailEl.textContent = parts.join(' · ');
         };
 
-        window.retryBoot = function () {
-          retryEl.style.display = 'none';
-          window.__ncSetBootStatus('checking', { percent: -1 });
-          window.location.search = '?nc_retry=' + Date.now();
-        };
+        if (retryBtn) {
+          retryBtn.addEventListener('click', function () {
+            actionsEl.classList.remove('visible');
+            window.__ncSetBootStatus('checking', { percent: -1 });
+            window.location.search = '?nc_retry=' + Date.now();
+          });
+        }
       })();
     </script>
   </body>

@@ -156,8 +156,8 @@ final class NightcordAppUpdater {
 
     init() {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 6.0
-        config.timeoutIntervalForResource = 10.0
+        config.timeoutIntervalForRequest = 8.0
+        config.timeoutIntervalForResource = 15.0
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.urlCache = nil
         self.session = URLSession(configuration: config)
@@ -165,11 +165,12 @@ final class NightcordAppUpdater {
 
     func checkOnceOnLaunch(completion: @escaping (UpdateCheckResult) -> Void) {
         let currentVersion = Self.installedAppVersion()
-        attemptManifestFetch(at: 0, errors: [], currentVersion: currentVersion, completion: completion)
+        attemptManifestFetch(at: 0, retryAttempt: 0, errors: [], currentVersion: currentVersion, completion: completion)
     }
 
     private func attemptManifestFetch(
         at index: Int,
+        retryAttempt: Int,
         errors: [String],
         currentVersion: String,
         completion: @escaping (UpdateCheckResult) -> Void
@@ -183,10 +184,10 @@ final class NightcordAppUpdater {
 
         let base = Self.manifestCandidateURLs[index]
         let ts = Int64(Date().timeIntervalSince1970 * 1000.0)
-        guard let manifestURL = URL(string: "\(base)?_nc_ts=\(ts)&_nc_n=\(index)") else {
+        guard let manifestURL = URL(string: "\(base)?_nc_ts=\(ts)&_nc_n=\(index)_\(retryAttempt)") else {
             var nextErrors = errors
             nextErrors.append("\(base): Invalid URL")
-            attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
+            attemptManifestFetch(at: index + 1, retryAttempt: 0, errors: nextErrors, currentVersion: currentVersion, completion: completion)
             return
         }
 
@@ -200,9 +201,15 @@ final class NightcordAppUpdater {
         let task = session.dataTask(with: request) { [weak self] data, response, error in
             guard let self else { return }
             if let error {
+                if retryAttempt == 0 {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
+                        self.attemptManifestFetch(at: index, retryAttempt: 1, errors: errors, currentVersion: currentVersion, completion: completion)
+                    }
+                    return
+                }
                 var nextErrors = errors
                 nextErrors.append("\(base): \(error.localizedDescription)")
-                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
+                self.attemptManifestFetch(at: index + 1, retryAttempt: 0, errors: nextErrors, currentVersion: currentVersion, completion: completion)
                 return
             }
             guard let httpResp = response as? HTTPURLResponse,
@@ -211,16 +218,22 @@ final class NightcordAppUpdater {
                   !data.isEmpty,
                   data.count <= Self.maxManifestBytes else {
                 let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if retryAttempt == 0 && (status >= 500 || status == 0) {
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.25) {
+                        self.attemptManifestFetch(at: index, retryAttempt: 1, errors: errors, currentVersion: currentVersion, completion: completion)
+                    }
+                    return
+                }
                 var nextErrors = errors
                 nextErrors.append("\(base): HTTP \(status)")
-                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
+                self.attemptManifestFetch(at: index + 1, retryAttempt: 0, errors: nextErrors, currentVersion: currentVersion, completion: completion)
                 return
             }
             let contentType = httpResp.value(forHTTPHeaderField: "Content-Type")
             if Self.looksLikeHTMLPayload(data, contentType: contentType) {
                 var nextErrors = errors
                 nextErrors.append("\(base): HTML fallback instead of JSON")
-                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
+                self.attemptManifestFetch(at: index + 1, retryAttempt: 0, errors: nextErrors, currentVersion: currentVersion, completion: completion)
                 return
             }
 
@@ -228,7 +241,7 @@ final class NightcordAppUpdater {
             if evaluated.status == .checkFailedContinue {
                 var nextErrors = errors
                 nextErrors.append("\(base): \(evaluated.errorMessage)")
-                self.attemptManifestFetch(at: index + 1, errors: nextErrors, currentVersion: currentVersion, completion: completion)
+                self.attemptManifestFetch(at: index + 1, retryAttempt: 0, errors: nextErrors, currentVersion: currentVersion, completion: completion)
                 return
             }
 

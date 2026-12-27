@@ -695,26 +695,40 @@ jobs:
           cp -R "${APP_DIR}" "${STAGE}/Payload/App.app"
           TARGET_APP="${STAGE}/Payload/App.app"
 
-          # Ensure clean metadata & executable permissions before signing so third-party signers accept the IPA.
+          # Ensure clean metadata, lint Info.plist & executable permissions before signing so third-party signers accept the IPA.
           xattr -cr "${TARGET_APP}"
+          plutil -lint "${TARGET_APP}/Info.plist"
           EXEC_NAME=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${TARGET_APP}/Info.plist")
           if [[ -z "${EXEC_NAME}" || ! -f "${TARGET_APP}/${EXEC_NAME}" ]]; then
             echo "App executable missing in bundle: ${EXEC_NAME:-<empty>}" >&2
             exit 1
           fi
-          chmod +x "${TARGET_APP}/${EXEC_NAME}"
+          chmod -R u+rwX,go+rX,go-w "${TARGET_APP}"
+          chmod 0755 "${TARGET_APP}/${EXEC_NAME}"
+
+          ENTITLEMENTS_PLIST="${RUNNER_TEMP}/nightcord-adhoc-entitlements.plist"
+          printf '%s\n' \
+            '<?xml version="1.0" encoding="UTF-8"?>' \
+            '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' \
+            '<plist version="1.0">' \
+            '<dict>' \
+            '  <key>get-task-allow</key>' \
+            '  <true/>' \
+            '</dict>' \
+            '</plist>' > "${ENTITLEMENTS_PLIST}"
+          plutil -lint "${ENTITLEMENTS_PLIST}"
 
           # Ad-hoc sign nested dylibs/frameworks first (LC_CODE_SIGNATURE + _CodeSignature required by ESign/AltStore/Sideloadly/zsign).
           if [[ -d "${TARGET_APP}/Frameworks" ]]; then
             while IFS= read -r -d '' dylib; do
-              chmod +x "${dylib}" || true
+              chmod 0755 "${dylib}" || true
               codesign --force --sign - --timestamp=none "${dylib}"
             done < <(find "${TARGET_APP}/Frameworks" -type f -name '*.dylib' -print0)
 
             while IFS= read -r -d '' fw; do
               FW_EXEC=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "${fw}/Info.plist" 2>/dev/null || true)
               if [[ -n "${FW_EXEC}" && -f "${fw}/${FW_EXEC}" ]]; then
-                chmod +x "${fw}/${FW_EXEC}"
+                chmod 0755 "${fw}/${FW_EXEC}"
               fi
               codesign --force --sign - --timestamp=none "${fw}"
             done < <(find "${TARGET_APP}/Frameworks" -depth -type d -name '*.framework' -print0)
@@ -723,17 +737,19 @@ jobs:
           # Sign any nested app extensions / plugins before the main app bundle.
           if [[ -d "${TARGET_APP}/PlugIns" ]]; then
             while IFS= read -r -d '' ext; do
-              codesign --force --sign - --timestamp=none "${ext}"
+              codesign --force --sign - --timestamp=none --entitlements "${ENTITLEMENTS_PLIST}" "${ext}"
             done < <(find "${TARGET_APP}/PlugIns" -depth -type d -name '*.appex' -print0)
           fi
 
-          codesign --force --sign - --timestamp=none "${TARGET_APP}"
+          codesign --force --sign - --timestamp=none --entitlements "${ENTITLEMENTS_PLIST}" "${TARGET_APP}"
           codesign --verify --deep --strict --verbose=2 "${TARGET_APP}"
+          codesign -d --entitlements :- "${TARGET_APP}" >/dev/null
+          rm -f "${ENTITLEMENTS_PLIST}"
 
           OUT_IPA="${DIST_DIR}/Nightcord-v${VER}-ios.ipa"
           rm -f "${OUT_IPA}"
-          # Package with standard zip (avoid ditto --sequesterRsrc injecting __MACOSX/ entries that break IPA signers).
-          (cd "${STAGE}" && zip -qry "${OUT_IPA}" Payload)
+          # Package with standard zip preserving symlinks (avoid ditto --sequesterRsrc injecting __MACOSX/ entries that break IPA signers).
+          (cd "${STAGE}" && zip -qry -y "${OUT_IPA}" Payload)
           unzip -t "${OUT_IPA}" >/dev/null
           if ! unzip -Z1 "${OUT_IPA}" | grep -qx 'Payload/App.app/Info.plist'; then
             echo "IPA missing Payload/App.app/Info.plist" >&2

@@ -639,6 +639,11 @@ export class VersionedBundleStore {
 
       const versionId = buildVersionId(indexSha, fileHashes);
       if (activeBefore && activeBefore === versionId) {
+        if (resolvedRemoteVersion && activeRemoteVersion && activeRemoteVersion !== resolvedRemoteVersion) {
+          throw new Error(
+            `Stale CDN content detected: remoteVersion bumped ${activeRemoteVersion} -> ${resolvedRemoteVersion} while site bundle hash (${versionId}) remained unchanged`,
+          );
+        }
         if (resolvedRemoteVersion && activeManifest && activeManifest.remoteVersion !== resolvedRemoteVersion) {
           await this.writeJsonAtomic(
             path.join(this.versionsDir, activeBefore, 'manifest.json'),

@@ -255,7 +255,7 @@ final class NightcordWebCacheManager {
                 let lower = nextPath.lowercased()
                 if lower.hasSuffix(".js") || lower.hasSuffix(".mjs") || lower.hasSuffix(".css") {
                     if let code = String(data: body, encoding: .utf8) {
-                        for extra in extractAssetsFromCode(code) {
+                        for extra in extractAssetsFromCode(code, sourcePath: nextPath) {
                             knownAssets.insert(extra)
                             if !visited.contains(extra) {
                                 queue.append(extra)
@@ -295,6 +295,16 @@ final class NightcordWebCacheManager {
             }
 
             let versionId = buildVersionId(indexSha256: indexSha, files: manifestFiles)
+            if let existing = loadedBundle,
+               existing.versionId == versionId,
+               let prevVer = loadedRemoteVersion,
+               !prevVer.isEmpty,
+               let targetVer = resolvedRemoteVersion,
+               targetVer != prevVer {
+                NSLog("[NightcordWebCache] Stale CDN HTML detected (remote=%@, existing=%@, same versionId=%@); refusing to poison remoteVersion", targetVer, prevVer, versionId)
+                throw FetchError.invalidPayload
+            }
+
             let manifest = BundleManifest(
                 versionId: versionId,
                 remoteVersion: resolvedRemoteVersion,
@@ -601,8 +611,26 @@ final class NightcordWebCacheManager {
         return rawStrings.compactMap { URL(string: $0) }
     }
 
+    private func isHashedViteAssetPath(_ rawPath: String) -> Bool {
+        let clean = rawPath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard clean.hasPrefix("/assets/"),
+              let range = clean.range(of: "-[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9]+$", options: .regularExpression) else {
+            return false
+        }
+        return !range.isEmpty
+    }
+
+    private func buildCacheBustedLiveURL(baseURLString: String, assetPath: String, attemptIndex: Int) -> URL? {
+        if isHashedViteAssetPath(assetPath) {
+            return URL(string: baseURLString)
+        }
+        let ts = Int64(Date().timeIntervalSince1970 * 1000.0)
+        let sep = baseURLString.contains("?") ? "&" : "?"
+        return URL(string: "\(baseURLString)\(sep)_nc_ts=\(ts)&_nc_n=\(attemptIndex)")
+    }
+
     private func fetchRemoteSiteAsset(_ path: String) throws -> Data {
-        guard let url = URL(string: "\(Self.trustedOrigin)\(path)") else {
+        guard let url = buildCacheBustedLiveURL(baseURLString: "\(Self.trustedOrigin)\(path)", assetPath: path, attemptIndex: 0) else {
             throw FetchError.invalidPayload
         }
         let isHtmlEntry = path == "/" || path == "/index.html"
@@ -616,9 +644,10 @@ final class NightcordWebCacheManager {
             )
         } catch let primaryError {
             let fallbacks = buildStaticGitHubFallbackURLs(for: path)
-            for fbURL in fallbacks {
+            for (idx, fbURL) in fallbacks.enumerated() {
+                let bustedFallback = buildCacheBustedLiveURL(baseURLString: fbURL.absoluteString, assetPath: path, attemptIndex: idx + 1) ?? fbURL
                 if let data = try? fetchBytes(
-                    url: fbURL,
+                    url: bustedFallback,
                     allowedHosts: ["raw.githubusercontent.com", "github.com"],
                     timeoutSeconds: 15.0,
                     maxBytes: Self.maxAssetBytes,
@@ -805,11 +834,48 @@ final class NightcordWebCacheManager {
         return Array(found).sorted()
     }
 
-    private func extractAssetsFromCode(_ code: String) -> [String] {
+    private func resolveRelativeAssetPath(_ rawRef: String, sourcePath: String) -> String? {
+        let trimmed = rawRef.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.hasPrefix("#"), !trimmed.hasPrefix("?") else {
+            return nil
+        }
+        if trimmed.hasPrefix("/") || trimmed.contains("://") {
+            return normalizeSameOriginPath(trimmed)
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasPrefix("data:") || lower.hasPrefix("blob:") || lower.hasPrefix("javascript:") || lower.hasPrefix("mailto:") || lower.hasPrefix("http:") || lower.hasPrefix("https:") {
+            return nil
+        }
+        if lower.contains("%2e") || lower.contains("\\") || lower.contains("%5c") {
+            return nil
+        }
+        let cleanSource = sourcePath.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? "/assets/index.js"
+        let cleanRef = trimmed.split(separator: "?", maxSplits: 1, omittingEmptySubsequences: false).first?.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+        guard !cleanRef.isEmpty else { return nil }
+
+        var stack = cleanSource.split(separator: "/").map(String.init)
+        if !stack.isEmpty {
+            stack.removeLast()
+        }
+        for seg in cleanRef.split(separator: "/").map(String.init) {
+            if seg.isEmpty || seg == "." { continue }
+            if seg == ".." {
+                if stack.isEmpty {
+                    return nil
+                }
+                stack.removeLast()
+            } else {
+                stack.append(seg)
+            }
+        }
+        return normalizeSameOriginPath("/" + stack.joined(separator: "/"))
+    }
+
+    private func extractAssetsFromCode(_ code: String, sourcePath: String = "/assets/index.js") -> [String] {
         var found = Set<String>()
         let patterns: [(String, Bool)] = [
-            ("[\"'`](/assets/[A-Za-z0-9_./-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf|json))[\"'`]", false),
-            ("[\"'`](\\./[A-Za-z0-9_.-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|ico|woff2?|ttf))[\"'`]", false),
+            ("[\"'`](/(?:assets|src/assets)/[A-Za-z0-9_./-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|json|mp3|wav|ogg|mp4|webm|wasm))[\"'`]", false),
+            ("[\"'`](\\.\\.?/[A-Za-z0-9_./-]+\\.(?:js|mjs|css|svg|png|jpg|jpeg|webp|gif|ico|woff2?|ttf|otf|mp3|wav|ogg|mp4|webm|wasm))[\"'`]", false),
             ("url\\(\\s*[\"']?([^)\"']+)[\"']?\\s*\\)", true),
         ]
         let nsRange = NSRange(code.startIndex..<code.endIndex, in: code)
@@ -823,11 +889,8 @@ final class NightcordWebCacheManager {
                       let range = Range(match.range(at: 1), in: code) else {
                     continue
                 }
-                var candidate = String(code[range])
-                if candidate.hasPrefix("./") {
-                    candidate = "/assets/" + String(candidate.dropFirst(2))
-                }
-                if let normalized = normalizeSameOriginPath(candidate),
+                let candidate = String(code[range])
+                if let normalized = resolveRelativeAssetPath(candidate, sourcePath: sourcePath),
                    isStaticAssetExtension(normalized) {
                     found.insert(normalized)
                 }
@@ -886,7 +949,11 @@ final class NightcordWebCacheManager {
 
     private func isStaticAssetExtension(_ path: String) -> Bool {
         let lower = path.lowercased()
-        let exts = [".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf", ".json", ".txt"]
+        let exts = [
+            ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico",
+            ".woff", ".woff2", ".ttf", ".otf", ".json", ".txt", ".mp3", ".wav", ".ogg",
+            ".mp4", ".webm", ".wasm",
+        ]
         return exts.contains { lower.hasSuffix($0) }
     }
 
@@ -930,6 +997,13 @@ final class NightcordWebCacheManager {
         if lower.hasSuffix(".woff2") { return "font/woff2" }
         if lower.hasSuffix(".woff") { return "font/woff" }
         if lower.hasSuffix(".ttf") { return "font/ttf" }
+        if lower.hasSuffix(".otf") { return "font/otf" }
+        if lower.hasSuffix(".mp3") { return "audio/mpeg" }
+        if lower.hasSuffix(".wav") { return "audio/wav" }
+        if lower.hasSuffix(".ogg") { return "audio/ogg" }
+        if lower.hasSuffix(".mp4") { return "video/mp4" }
+        if lower.hasSuffix(".webm") { return "video/webm" }
+        if lower.hasSuffix(".wasm") { return "application/wasm" }
         if lower.hasSuffix(".json") { return "application/json; charset=utf-8" }
         if lower.hasSuffix(".txt") { return "text/plain; charset=utf-8" }
         return "application/octet-stream"
@@ -1480,7 +1554,9 @@ final class NightcordLoopbackServer {
             "Content-Length: \(body.count)\r\n" +
             "X-Content-Type-Options: nosniff\r\n"
         if localCacheHeaders {
-            header += "Cache-Control: no-store\r\n" +
+            header += "Cache-Control: no-store, no-cache, must-revalidate\r\n" +
+                "Pragma: no-cache\r\n" +
+                "Expires: 0\r\n" +
                 "X-Nightcord-Cache: verified-local\r\n"
         }
         for (name, value) in extraHeaders {

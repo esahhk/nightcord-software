@@ -556,11 +556,32 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
         currentLoopbackPort = port
 
         let delay: TimeInterval = (result.status == .updateComplete) ? 0.16 : 0.0
+        let shouldBustBootUrl = (result.status == .updateComplete)
         let loadBlock = { [weak self] in
             guard let self, let webView = self.webView else { return }
             self.appPageLoaded = false
-            webView.load(URLRequest(url: targetURL))
-            self.scheduleFallbackHide()
+            var finalURL = targetURL
+            if shouldBustBootUrl, var comps = URLComponents(url: targetURL, resolvingAgainstBaseURL: false) {
+                comps.queryItems = [URLQueryItem(name: "_nc_boot", value: String(Int64(Date().timeIntervalSince1970 * 1000)))]
+                if let busted = comps.url {
+                    finalURL = busted
+                }
+            }
+            let req = URLRequest(url: finalURL, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 30)
+            let performLoad = {
+                webView.load(req)
+                self.scheduleFallbackHide()
+            }
+            if shouldBustBootUrl {
+                let cacheTypes: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+                WKWebsiteDataStore.default().removeData(ofTypes: cacheTypes, modifiedSince: .distantPast) {
+                    DispatchQueue.main.async {
+                        performLoad()
+                    }
+                }
+            } else {
+                performLoad()
+            }
         }
 
         if delay == 0.0 {
@@ -878,6 +899,15 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
         (function(){
           if(window.__ncIosInputShimInstalled){return;}
           window.__ncIosInputShimInstalled=true;
+          function injectCompatStyles(){
+            try{
+              if(document.getElementById('nc-ios-layout-compat')){return;}
+              var style=document.createElement('style');
+              style.id='nc-ios-layout-compat';
+              style.textContent='[role="dialog"]{overscroll-behavior:contain;}[role="dialog"]>form,[role="dialog"]>div{max-height:calc(var(--nc-app-height,100vh) - 24px)!important;}[data-testid="stage-guide-modal"]>div{display:flex!important;flex-direction:column!important;overflow-y:auto!important;-webkit-overflow-scrolling:touch;}[role="dialog"] .overflow-y-auto,[role="dialog"] .nc-scroll{min-height:0!important;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y;}';
+              (document.head||document.documentElement).appendChild(style);
+            }catch(e){}
+          }
           function syncComposer(el){
             if(!el||el.tagName!=='INPUT'){return;}
             if(el.getAttribute('aria-label')!=='\\u30e1\\u30c3\\u30bb\\u30fc\\u30b8\\u3092\\u9001\\u4fe1'){return;}
@@ -890,36 +920,49 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
               el.removeAttribute('enterkeyhint');
             }
           }
+          function computeViewportHeightPx(){
+            var vv=window.visualViewport&&typeof window.visualViewport.height==='number'?window.visualViewport.height:0;
+            var ih=window.innerHeight||0;
+            var ch=document.documentElement?document.documentElement.clientHeight||0:0;
+            var h=vv>0?vv:Math.max(ih,ch);
+            return h>0?(Math.round(h)+'px'):'100vh';
+          }
           var supportsDvh=false;
           try{supportsDvh=!!(window.CSS&&typeof CSS.supports==='function'&&CSS.supports('height','100dvh'));}catch(e){}
-          if(!supportsDvh&&document.documentElement&&document.documentElement.style&&document.documentElement.style.setProperty){
-            try{
-              var rootStyle=document.documentElement.style;
+          try{
+            var rootStyle=document.documentElement&&document.documentElement.style;
+            if(rootStyle&&rootStyle.setProperty){
               var rawSetProp=rootStyle.setProperty.bind(rootStyle);
-              var safeVal=function(v){
-                var s=String(v==null?'':v).trim().toLowerCase();
-                if(s.indexOf('dvh')>=0||s.indexOf('svh')>=0||s.indexOf('lvh')>=0){
-                  return Math.max(window.innerHeight||0,document.documentElement.clientHeight||0)+'px';
-                }
-                return v;
+              if(!supportsDvh){
+                var safeVal=function(v){
+                  var s=String(v==null?'':v).trim().toLowerCase();
+                  if(s.indexOf('dvh')>=0||s.indexOf('svh')>=0||s.indexOf('lvh')>=0){
+                    return computeViewportHeightPx();
+                  }
+                  return v;
+                };
+                rootStyle.setProperty=function(prop,val,prio){
+                  if(prop==='--nc-app-height'){val=safeVal(val);}
+                  return rawSetProp(prop,val,prio);
+                };
+              }
+              var syncAppHeight=function(){
+                var hPx=computeViewportHeightPx();
+                rawSetProp('--nc-app-height',hPx);
               };
-              rootStyle.setProperty=function(prop,val,prio){
-                if(prop==='--nc-app-height'){val=safeVal(val);}
-                return rawSetProp(prop,val,prio);
-              };
-              rawSetProp('--nc-app-height',safeVal('100dvh'));
-              window.addEventListener('resize',function(){
-                var ae=document.activeElement;
-                var isText=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);
-                if(!isText){rawSetProp('--nc-app-height',safeVal('100dvh'));}
-              },{passive:true});
+              syncAppHeight();
+              window.addEventListener('resize',syncAppHeight,{passive:true});
               window.addEventListener('orientationchange',function(){
-                window.setTimeout(function(){rawSetProp('--nc-app-height',safeVal('100dvh'));},120);
+                window.setTimeout(syncAppHeight,140);
               },{passive:true});
-            }catch(e){}
-          }
+              if(window.visualViewport&&typeof window.visualViewport.addEventListener==='function'){
+                window.visualViewport.addEventListener('resize',syncAppHeight,{passive:true});
+              }
+            }
+          }catch(e){}
           function syncAll(){
             try{
+              injectCompatStyles();
               var nodes=document.querySelectorAll('input[aria-label="\\u30e1\\u30c3\\u30bb\\u30fc\\u30b8\\u3092\\u9001\\u4fe1"]');
               for(var i=0;i<nodes.length;i++){syncComposer(nodes[i]);}
             }catch(e){}
@@ -937,7 +980,17 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
               }
             }catch(e){}
           }
-          document.addEventListener('focusin',function(ev){syncComposer(ev.target);},true);
+          document.addEventListener('focusin',function(ev){
+            var t=ev.target;
+            syncComposer(t);
+            try{
+              if(t&&(t.tagName==='INPUT'||t.tagName==='TEXTAREA'||t.tagName==='SELECT')&&t.closest&&t.closest('[role="dialog"]')){
+                window.setTimeout(function(){
+                  try{t.scrollIntoView({block:'nearest',inline:'nearest'});}catch(e){}
+                },180);
+              }
+            }catch(e){}
+          },true);
           document.addEventListener('change',function(ev){
             if(ev.target&&ev.target.tagName==='SELECT'){window.setTimeout(resetDocScroll,20);}
           },true);
@@ -1265,10 +1318,31 @@ final class MainViewController: CAPBridgeViewController, WKScriptMessageHandler,
         return cacheManager.hasVerifiedLocalVersion()
     }
 
+    fileprivate func resolveExternalNightcordTarget(_ url: URL) -> URL? {
+        let isLocal = isLoopbackBundleURL(url)
+        let isTrusted = isTrustedNightcordURL(url)
+        guard isLocal || isTrusted else { return nil }
+        let path = url.path.lowercased()
+        let isAppDownload = path == "/app"
+            || path.hasPrefix("/app/")
+            || path == "/version.json"
+            || NightcordWebCacheManager.isExcludedWebPath(path)
+        guard isAppDownload else { return nil }
+        if isTrusted {
+            return url
+        }
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else { return nil }
+        comps.scheme = "https"
+        comps.host = NightcordWebCacheManager.trustedHost
+        comps.port = nil
+        return comps.url
+    }
+
     fileprivate func openExternalURL(_ url: URL) {
-        let scheme = url.scheme?.lowercased() ?? ""
+        let resolved = resolveExternalNightcordTarget(url) ?? url
+        let scheme = resolved.scheme?.lowercased() ?? ""
         guard scheme == "https" || scheme == "http" || scheme == "mailto" else { return }
-        UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        UIApplication.shared.open(resolved, options: [:], completionHandler: nil)
     }
 
     private func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {
@@ -1347,6 +1421,18 @@ private final class NightcordWebViewDelegateProxy: NSObject, WKNavigationDelegat
             } else {
                 decisionHandler(.allow)
             }
+            return
+        }
+
+        if let externalTarget = owner.resolveExternalNightcordTarget(navURL) {
+            owner.openExternalURL(externalTarget)
+            decisionHandler(.cancel)
+            return
+        }
+
+        if #available(iOS 14.5, *), navigationAction.shouldPerformDownload {
+            owner.openExternalURL(navURL)
+            decisionHandler(.cancel)
             return
         }
 
@@ -1490,7 +1576,7 @@ private final class NightcordWebViewDelegateProxy: NSObject, WKNavigationDelegat
         windowFeatures: WKWindowFeatures
     ) -> WKWebView? {
         if let owner, let url = navigationAction.request.url {
-            owner.openExternalURL(url)
+            owner.openExternalURL(owner.resolveExternalNightcordTarget(url) ?? url)
         }
         return nil
     }

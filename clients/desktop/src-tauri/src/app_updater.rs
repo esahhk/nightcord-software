@@ -639,8 +639,8 @@ pub fn check_for_app_update(
     diag_dir: &Path,
 ) -> Option<AvailableAppUpdate> {
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(5))
-        .timeout_read(Duration::from_secs(8))
+        .timeout_connect(Duration::from_secs(8))
+        .timeout_read(Duration::from_secs(12))
         .redirects(3)
         .build();
 
@@ -784,11 +784,25 @@ fn meta_matches_update(meta_path: &Path, update: &AvailableAppUpdate) -> bool {
     ver == update.latest_version.trim() && sha.eq_ignore_ascii_case(update.sha256.trim())
 }
 
-fn write_part_meta(meta_path: &Path, update: &AvailableAppUpdate) {
+fn meta_matches_candidate_url(meta_path: &Path, candidate_url: &str) -> bool {
+    let Ok(content) = fs::read_to_string(meta_path) else {
+        return false;
+    };
+    let mut lines = content.lines();
+    let _ver = lines.next();
+    let _sha = lines.next();
+    match lines.next().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(saved_url) => saved_url == candidate_url.trim(),
+        None => true,
+    }
+}
+
+fn write_part_meta(meta_path: &Path, update: &AvailableAppUpdate, candidate_url: &str) {
     let body = format!(
-        "{}\n{}\n",
+        "{}\n{}\n{}\n",
         update.latest_version.trim(),
-        update.sha256.trim().to_ascii_lowercase()
+        update.sha256.trim().to_ascii_lowercase(),
+        candidate_url.trim(),
     );
     let _ = fs::write(meta_path, body);
 }
@@ -1223,11 +1237,9 @@ where
             }
         }
     }
-    write_part_meta(&meta_path, update);
-
     let agent = ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_secs(10))
-        .timeout_read(Duration::from_secs(45))
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
         .redirects(0)
         .build();
 
@@ -1239,6 +1251,10 @@ where
             errors.push(format!("{candidate_url}: untrusted host"));
             continue;
         }
+        if tmp_path.is_file() && !meta_matches_candidate_url(&meta_path, candidate_url) {
+            let _ = fs::remove_file(&tmp_path);
+        }
+        write_part_meta(&meta_path, update, candidate_url);
         let source_label = if candidate_url.contains(DOWNLOAD_SITE_HOST) {
             "主下载源(download.esahhk.xyz)"
         } else {
@@ -1637,6 +1653,43 @@ mod tests {
 
         assert!(verify_file_sha256(&file, &hex).is_ok());
         assert!(verify_file_sha256(&file, &"0".repeat(64)).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn part_meta_tracks_candidate_url_for_safe_fallback_switching() {
+        let dir = std::env::temp_dir().join(format!(
+            "nc-updater-meta-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let meta = dir.join("setup.exe.part.meta");
+        let sha = "f".repeat(64);
+        let upd = AvailableAppUpdate {
+            platform: "windows".to_string(),
+            current_version: "2.8.0".to_string(),
+            latest_version: "2.8.1".to_string(),
+            minimum_version: "2.7.0".to_string(),
+            mandatory: false,
+            changelog: String::new(),
+            download_url: "https://download.esahhk.xyz/app/releases/2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe".to_string(),
+            download_urls: Vec::new(),
+            source_url: String::new(),
+            release_url: String::new(),
+            sha256: sha,
+            file_name: "Nightcord-v2.8.1-windows-x64-setup.exe".to_string(),
+            expected_size: 1024,
+        };
+        write_part_meta(&meta, &upd, &upd.download_url);
+        assert!(meta_matches_update(&meta, &upd));
+        assert!(meta_matches_candidate_url(&meta, &upd.download_url));
+        assert!(!meta_matches_candidate_url(
+            &meta,
+            "https://github.com/esahhk/nightcord-software/releases/download/v2.8.1/Nightcord-v2.8.1-windows-x64-setup.exe"
+        ));
         let _ = fs::remove_dir_all(&dir);
     }
 }

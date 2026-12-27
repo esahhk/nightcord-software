@@ -56,10 +56,10 @@ public class NightcordAppUpdater {
     private static final int MAX_MANIFEST_BYTES = 512 * 1024;
     private static final long MAX_APK_BYTES = 256L * 1024L * 1024L;
     private static final int MAX_REDIRECTS = 6;
-    private static final int CONNECT_TIMEOUT_MS = 5000;
-    private static final int READ_TIMEOUT_MS = 8000;
-    private static final int DOWNLOAD_CONNECT_TIMEOUT_MS = 10000;
-    private static final int DOWNLOAD_READ_TIMEOUT_MS = 45000;
+    private static final int CONNECT_TIMEOUT_MS = 8000;
+    private static final int READ_TIMEOUT_MS = 12000;
+    private static final int DOWNLOAD_CONNECT_TIMEOUT_MS = 15000;
+    private static final int DOWNLOAD_READ_TIMEOUT_MS = 60000;
 
     private static final Pattern SEMVER_PATTERN = Pattern.compile(
         "^v?(\\d+)\\.(\\d+)\\.(\\d+)(?:-([0-9A-Za-z.-]+))?(?:\\+[0-9A-Za-z.-]+)?$"

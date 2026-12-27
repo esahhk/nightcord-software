@@ -274,6 +274,33 @@ fn build_cache_busted_version_url(base_url: &str, nonce: usize) -> String {
     format!("{trimmed}{sep}_nc_ts={}&_nc_n={nonce}", epoch_millis())
 }
 
+fn is_hashed_vite_asset_path(asset_path: &str) -> bool {
+    let trimmed = asset_path.split('?').next().unwrap_or(asset_path);
+    if !trimmed.starts_with("/assets/") {
+        return false;
+    }
+    let file_name = trimmed.rsplit('/').next().unwrap_or("");
+    let Some((stem, _ext)) = file_name.rsplit_once('.') else {
+        return false;
+    };
+    let Some((_, hash)) = stem.rsplit_once('-') else {
+        return false;
+    };
+    hash.len() >= 6
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn build_cache_busted_site_asset_url(asset_path: &str, nonce: usize) -> String {
+    let base_url = format!("{TRUSTED_ORIGIN}{asset_path}");
+    if asset_path == "/" || asset_path == "/index.html" || !is_hashed_vite_asset_path(asset_path) {
+        build_cache_busted_version_url(&base_url, nonce)
+    } else {
+        base_url
+    }
+}
+
 fn append_sync_log(cache_root: &Path, stage: &str, message: &str) {
     const MAX_LOG_BYTES: u64 = 128 * 1024;
     let log_path = cache_root.join("cache-sync.log");
@@ -482,17 +509,22 @@ where
         .redirects(2)
         .build();
 
+    let mut asset_nonce: usize = 0;
     prepare_with_version_and_site_fetchers(
         cache_root,
         &mut on_progress,
         Some(&|| fetch_version_manifest_live(&version_agent)),
         |asset_path| {
-            let primary_url = format!("{TRUSTED_ORIGIN}{asset_path}");
+            asset_nonce = asset_nonce.wrapping_add(1);
+            let primary_url = build_cache_busted_site_asset_url(asset_path, asset_nonce);
             match fetch_asset_url_bytes(&agent, &primary_url, asset_path) {
                 Ok(buf) => Ok(buf),
                 Err(primary_err) => {
-                    for fallback_url in build_static_github_fallback_urls(asset_path) {
-                        if let Ok(buf) = fetch_asset_url_bytes(&agent, &fallback_url, asset_path) {
+                    for (fb_idx, fallback_url) in
+                        build_static_github_fallback_urls(asset_path).into_iter().enumerate()
+                    {
+                        let busted_fb = build_cache_busted_version_url(&fallback_url, asset_nonce + fb_idx + 1);
+                        if let Ok(buf) = fetch_asset_url_bytes(&agent, &busted_fb, asset_path) {
                             return Ok(buf);
                         }
                     }
@@ -687,7 +719,7 @@ where
             let lower = next_path.to_ascii_lowercase();
             if lower.ends_with(".js") || lower.ends_with(".mjs") || lower.ends_with(".css") {
                 let text = String::from_utf8_lossy(&body);
-                for extra in extract_assets_from_code(&text) {
+                for extra in extract_assets_from_code(&text, &next_path) {
                     known_assets.insert(extra.clone());
                     if !visited.contains(&extra) {
                         queue.push_back(extra);
@@ -730,6 +762,20 @@ where
         let new_version_id = compute_version_id(&index_sha, &file_hashes);
         if let Some(ref cur) = existing_active {
             if cur.version_id == new_version_id && verify_version_dir(&cur.version_dir) {
+                let stale_cdn_hit = match (&cur.remote_version, &resolved_remote_version) {
+                    (Some(existing_ver), Some(remote_ver)) => existing_ver != remote_ver,
+                    _ => false,
+                };
+                if stale_cdn_hit {
+                    return Err((
+                        format!(
+                            "version.json reported {} but site HTML/assets matched cached {}",
+                            resolved_remote_version.as_deref().unwrap_or(""),
+                            cur.remote_version.as_deref().unwrap_or("")
+                        ),
+                        false,
+                    ));
+                }
                 let effective_ver = resolved_remote_version.clone().or_else(|| cur.remote_version.clone());
                 if let Some(ref rv) = resolved_remote_version {
                     update_manifest_remote_version(&cur.version_dir, rv);
@@ -1086,9 +1132,59 @@ fn extract_assets_from_html(html: &str) -> Vec<String> {
     sorted
 }
 
-fn extract_assets_from_code(code: &str) -> Vec<String> {
+fn resolve_relative_asset_path(raw_ref: &str, source_path: &str) -> Option<String> {
+    let trimmed = raw_ref.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('?') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("%2e") || lower.contains('\\') || lower.contains("%5c") {
+        return None;
+    }
+    let clean_source = normalize_same_origin_path(source_path).unwrap_or_else(|| "/assets/index.js".to_string());
+    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        let parent_segments: Vec<&str> = clean_source
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let parent_len = parent_segments.len().saturating_sub(1);
+        let ref_base = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+        let mut depth = parent_len as isize;
+        for seg in ref_base.split('/').filter(|s| !s.is_empty()) {
+            if seg == "." {
+                continue;
+            } else if seg == ".." {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            } else {
+                depth += 1;
+            }
+        }
+        let base_url = Url::parse(&format!("{TRUSTED_ORIGIN}{clean_source}")).ok()?;
+        let resolved = base_url.join(trimmed).ok()?;
+        if !resolved.scheme().eq_ignore_ascii_case("https")
+            || !resolved
+                .host_str()
+                .map(|h| h.eq_ignore_ascii_case(TRUSTED_HOST))
+                .unwrap_or(false)
+            || !matches!(resolved.port(), None | Some(443))
+        {
+            return None;
+        }
+        let path = resolved.path();
+        if is_excluded_web_path(path) || has_unsafe_segments(path) {
+            return None;
+        }
+        return Some(if path.is_empty() { "/".to_string() } else { path.to_string() });
+    }
+    normalize_same_origin_path(trimmed)
+}
+
+fn extract_assets_from_code(code: &str, source_path: &str) -> Vec<String> {
     let mut out: HashSet<String> = HashSet::new();
-    for prefix in ["/assets/", "./"] {
+    for prefix in ["/assets/", "/src/assets/", "./", "../"] {
         let mut idx = 0;
         while let Some(found) = code[idx..].find(prefix) {
             let start = idx + found;
@@ -1098,12 +1194,7 @@ fn extract_assets_from_code(code: &str) -> Vec<String> {
                 let quote = bytes[start - 1];
                 if let Some(rel_end) = code[start..].bytes().position(|b| b == quote) {
                     let candidate = &code[start..start + rel_end];
-                    let mapped = if let Some(rest) = candidate.strip_prefix("./") {
-                        format!("/assets/{rest}")
-                    } else {
-                        candidate.to_string()
-                    };
-                    if let Some(norm) = normalize_same_origin_path(&mapped) {
+                    if let Some(norm) = resolve_relative_asset_path(candidate, source_path) {
                         if has_static_ext(&norm) {
                             out.insert(norm);
                         }
@@ -1120,7 +1211,7 @@ fn extract_assets_from_code(code: &str) -> Vec<String> {
         let after = &cursor[pos + 4..];
         if let Some(close) = after.find(')') {
             let raw = after[..close].trim().trim_matches('"').trim_matches('\'');
-            if let Some(norm) = normalize_same_origin_path(raw) {
+            if let Some(norm) = resolve_relative_asset_path(raw, source_path) {
                 if has_static_ext(&norm) {
                     out.insert(norm);
                 }
@@ -1153,7 +1244,7 @@ fn has_static_ext(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
     [
         ".js", ".mjs", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff2",
-        ".woff", ".ttf", ".json", ".txt",
+        ".woff", ".ttf", ".otf", ".json", ".txt", ".mp3", ".wav", ".ogg", ".mp4", ".webm", ".wasm",
     ]
     .iter()
     .any(|ext| lower.ends_with(ext))
@@ -1294,6 +1385,8 @@ fn guess_mime_type(asset_path: &str) -> &'static str {
         "font/woff"
     } else if lower.ends_with(".ttf") {
         "font/ttf"
+    } else if lower.ends_with(".otf") {
+        "font/otf"
     } else if lower.ends_with(".mp3") {
         "audio/mpeg"
     } else if lower.ends_with(".wav") {
@@ -1302,6 +1395,8 @@ fn guess_mime_type(asset_path: &str) -> &'static str {
         "audio/ogg"
     } else if lower.ends_with(".mp4") {
         "video/mp4"
+    } else if lower.ends_with(".webm") {
+        "video/webm"
     } else if lower.ends_with(".wasm") {
         "application/wasm"
     } else {
@@ -1516,5 +1611,47 @@ mod tests {
         assert!(!with_query.contains("&?"));
         let without_query = build_cache_busted_version_url("https://nightcord.esahhk.xyz/version.json", 0);
         assert!(without_query.contains("/version.json?_nc_ts="));
+    }
+
+    #[test]
+    fn stale_cdn_html_does_not_poison_cached_remote_version_and_resolves_relative_assets() {
+        let tmp = std::env::temp_dir().join(format!("nc-rust-stale-{}", epoch_millis()));
+        let _ = fs::remove_dir_all(&tmp);
+
+        let initial = prepare_with_version_and_site_fetchers(
+            &tmp,
+            &mut |_| {},
+            Some(&|| Ok(br#"{"version":"2.7.6"}"#.to_vec())),
+            |p| mock_bundle_response(p, "/assets/index-111.js", "/assets/index-111.css", None),
+        );
+        assert_eq!(initial.status, SyncStatus::Updated);
+        assert_eq!(
+            initial.active.as_ref().unwrap().remote_version.as_deref(),
+            Some("2.7.6")
+        );
+
+        let stale_hit = prepare_with_version_and_site_fetchers(
+            &tmp,
+            &mut |_| {},
+            Some(&|| Ok(br#"{"version":"2.7.7.1"}"#.to_vec())),
+            |p| mock_bundle_response(p, "/assets/index-111.js", "/assets/index-111.css", None),
+        );
+        assert_eq!(stale_hit.status, SyncStatus::UpdateFailed);
+        assert_eq!(
+            stale_hit.active.as_ref().unwrap().remote_version.as_deref(),
+            Some("2.7.6")
+        );
+
+        let extracted = extract_assets_from_code(
+            r#"@font-face{src:url("../fonts/nightcord.otf") format("opentype");}import"./chunk-xyz.js";"#,
+            "/assets/css/main.css",
+        );
+        assert!(extracted.contains(&"/assets/fonts/nightcord.otf".to_string()));
+        assert!(extracted.contains(&"/assets/css/chunk-xyz.js".to_string()));
+
+        assert!(build_cache_busted_site_asset_url("/", 1).contains("_nc_ts="));
+        assert!(!build_cache_busted_site_asset_url("/assets/index-abc12345.js", 1).contains("_nc_ts="));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

@@ -399,6 +399,9 @@ public class MainActivity extends BridgeActivity {
         View topDivider = new View(this);
         topDivider.setBackgroundColor(Color.parseColor("#29203B"));
 
+        ScrollView centerScroll = new ScrollView(this);
+        centerScroll.setFillViewport(true);
+        centerScroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
         FrameLayout centerWrap = new FrameLayout(this);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
@@ -560,14 +563,24 @@ public class MainActivity extends BridgeActivity {
             Gravity.CENTER
         );
         int marginH = dp(20);
+        int marginV = dp(16);
         cardLp.leftMargin = marginH;
         cardLp.rightMargin = marginH;
+        cardLp.topMargin = marginV;
+        cardLp.bottomMargin = marginV;
         centerWrap.addView(card, cardLp);
+        centerScroll.addView(
+            centerWrap,
+            new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+        );
 
         shell.addView(topBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(28)));
         shell.addView(topDivider, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)));
         shell.addView(
-            centerWrap,
+            centerScroll,
             new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1.0f)
         );
 
@@ -1705,6 +1718,42 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    private static boolean isTrustedExternalDownloadUri(Uri uri) {
+        if (uri == null || !"https".equalsIgnoreCase(uri.getScheme())) {
+            return false;
+        }
+        String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
+        int port = uri.getPort();
+        if (port != -1 && port != 443) {
+            return false;
+        }
+        return TRUSTED_HOST.equals(host) ||
+            "download.esahhk.xyz".equals(host) ||
+            "github.com".equals(host) ||
+            "objects.githubusercontent.com".equals(host) ||
+            "release-assets.githubusercontent.com".equals(host) ||
+            "github-releases.githubusercontent.com".equals(host) ||
+            "raw.githubusercontent.com".equals(host);
+    }
+
+    private static boolean isNightcordExternalAssetPath(Uri uri) {
+        if (uri == null) {
+            return false;
+        }
+        String path = uri.getPath() != null ? uri.getPath().toLowerCase(Locale.US) : "";
+        return "/app".equals(path) ||
+            path.startsWith("/app/") ||
+            "/version.json".equals(path) ||
+            path.endsWith(".apk") ||
+            path.endsWith(".aab") ||
+            path.endsWith(".exe") ||
+            path.endsWith(".msi") ||
+            path.endsWith(".ipa") ||
+            path.endsWith(".tar.gz") ||
+            path.endsWith(".tgz") ||
+            path.endsWith(".zip");
+    }
+
     private DownloadListener createFallbackDownloadListener() {
         return (url, userAgent, contentDisposition, mimetype, contentLength) -> {
             if (url == null || !isWebViewCurrentlyOnTrustedOrigin()) {
@@ -1732,7 +1781,7 @@ public class MainActivity extends BridgeActivity {
                 return;
             }
             Uri parsed = Uri.parse(url);
-            if (isTrustedNightcordUri(parsed)) {
+            if (isTrustedExternalDownloadUri(parsed)) {
                 openInExternalBrowser(parsed);
             }
         };
@@ -1818,7 +1867,14 @@ public class MainActivity extends BridgeActivity {
             if (uri == null) {
                 return true;
             }
-            if ("about:blank".equals(uri.toString()) || isTrustedNightcordUri(uri)) {
+            if ("about:blank".equals(uri.toString())) {
+                return false;
+            }
+            if (isTrustedNightcordUri(uri)) {
+                if (request.isForMainFrame() && isNightcordExternalAssetPath(uri)) {
+                    openInExternalBrowser(uri);
+                    return true;
+                }
                 return false;
             }
 
@@ -2396,6 +2452,17 @@ public class MainActivity extends BridgeActivity {
             "try{supportsDvh=!!(window.CSS&&typeof CSS.supports==='function'&&CSS.supports('height','100dvh'));}catch(e){}" +
             "var rootStyle=document.documentElement&&document.documentElement.style;" +
             "var rawSetProp=rootStyle&&rootStyle.setProperty?rootStyle.setProperty.bind(rootStyle):null;" +
+            "try{" +
+            "if(!document.getElementById('nc-android-layout-compat')){" +
+            "var st=document.createElement('style');" +
+            "st.id='nc-android-layout-compat';" +
+            "st.textContent=" +
+            "'[role=\"dialog\"]>form,[role=\"dialog\"]>div{max-height:calc(var(--nc-app-height,100vh) - 24px)!important;}'+" +
+            "'[data-testid=\"stage-guide-modal\"]>div{display:flex!important;flex-direction:column!important;overflow-y:auto!important;}'+" +
+            "'[role=\"dialog\"] .overflow-y-auto,[role=\"dialog\"] .nc-scroll{min-height:0!important;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;touch-action:pan-y;}';" +
+            "(document.head||document.documentElement).appendChild(st);" +
+            "}" +
+            "}catch(e){}" +
             "function safeAppHeightValue(val){" +
             "if(supportsDvh){return val;}" +
             "var s=String(val==null?'':val).trim().toLowerCase();" +
@@ -2406,21 +2473,38 @@ public class MainActivity extends BridgeActivity {
             "if(!rootStyle||!rawSetProp){return;}" +
             "try{rawSetProp('--nc-app-height',safeAppHeightValue(val));}catch(e){}" +
             "}" +
-            "if(!supportsDvh&&rootStyle&&rawSetProp){" +
+            "function syncVisualViewportHeight(){" +
+            "if(!rootStyle||!rawSetProp){return;}" +
             "try{" +
+            "var vvH=(window.visualViewport&&window.visualViewport.height)||window.innerHeight||document.documentElement.clientHeight||0;" +
+            "if(vvH>0){rawSetProp('--nc-app-height',vvH+'px');}" +
+            "}catch(e){}" +
+            "}" +
+            "if(rootStyle&&rawSetProp){" +
+            "try{" +
+            "if(!supportsDvh){" +
             "rootStyle.setProperty=function(prop,val,prio){" +
             "if(prop==='--nc-app-height'){val=safeAppHeightValue(val);}" +
             "return rawSetProp(prop,val,prio);" +
             "};" +
-            "applySafeAppHeight('100dvh');" +
-            "window.addEventListener('resize',function(){" +
-            "var ae=document.activeElement;" +
-            "var isText=ae&&(ae.tagName==='INPUT'||ae.tagName==='TEXTAREA'||ae.isContentEditable);" +
-            "if(!isText){applySafeAppHeight('100dvh');}" +
-            "},{passive:true});" +
+            "}" +
+            "syncVisualViewportHeight();" +
+            "window.addEventListener('resize',syncVisualViewportHeight,{passive:true});" +
+            "if(window.visualViewport&&window.visualViewport.addEventListener){" +
+            "window.visualViewport.addEventListener('resize',syncVisualViewportHeight,{passive:true});" +
+            "}" +
             "window.addEventListener('orientationchange',function(){" +
-            "window.setTimeout(function(){applySafeAppHeight('100dvh');},120);" +
+            "window.setTimeout(syncVisualViewportHeight,120);" +
             "},{passive:true});" +
+            "document.addEventListener('focusin',function(ev){" +
+            "var el=ev&&ev.target;" +
+            "if(!el||!(el.tagName==='INPUT'||el.tagName==='TEXTAREA'||el.tagName==='SELECT')){return;}" +
+            "if(el.closest&&el.closest('[role=\"dialog\"]')){" +
+            "window.setTimeout(function(){" +
+            "try{el.scrollIntoView({block:'nearest',inline:'nearest'});}catch(e){}" +
+            "},140);" +
+            "}" +
+            "},true);" +
             "}catch(e){}" +
             "}" +
             "window.__ncLastSelectAt=0;" +

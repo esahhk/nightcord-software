@@ -153,6 +153,22 @@ public class NightcordWebCacheManagerTest {
                 fail("Expected native manifest rejection");
             } catch (IOException expected) {
             }
+
+            // 8. Remote version.json bumps to 2.7.7.1 while CDN still returns 2.7.2 HTML/assets -> must NOT poison cached remoteVersion
+            transport.setSiteVersion("2.7.2");
+            NightcordWebCacheManager mgrClean = new NightcordWebCacheManager(
+                cacheRoot, builtin, transport, diag, Boolean.TRUE
+            );
+            assertEquals("2.7.2", mgrClean.prepareOnLaunch(null).remoteVersion);
+
+            transport.remoteVersion = "2.7.7.1";
+            NightcordWebCacheManager staleCdnMgr = new NightcordWebCacheManager(
+                cacheRoot, builtin, transport, diag, Boolean.TRUE
+            );
+            NightcordWebCacheManager.SyncResult staleRes = staleCdnMgr.prepareOnLaunch(null);
+            assertEquals(NightcordWebCacheManager.Status.UPDATE_FAILED_FALLBACK, staleRes.status);
+            assertEquals("2.7.2", staleRes.remoteVersion);
+            assertEquals("2.7.2", staleCdnMgr.getActiveWebVersion());
         } finally {
             deleteDir(tmpDir);
         }

@@ -559,6 +559,16 @@ public class NightcordWebCacheManager {
             String newVersionId = computeVersionId(indexSha, sortedHashes);
             String effectiveRemoteVersion = resolvedRemoteVersion != null ? resolvedRemoteVersion : activeRemoteVersion;
             if (hasBootableTier1OrTier3 && activeVersionId != null && activeVersionId.equals(newVersionId) && verifyVersionDirectory(activeVersionDir)) {
+                boolean staleCdnHit =
+                    resolvedRemoteVersion != null &&
+                    activeRemoteVersion != null &&
+                    !activeRemoteVersion.trim().isEmpty() &&
+                    !resolvedRemoteVersion.equals(activeRemoteVersion);
+                if (staleCdnHit) {
+                    throw new IOException(
+                        "version.json 已更新至 v" + resolvedRemoteVersion + "，但站点页面仍命中旧缓存 (v" + activeRemoteVersion + ")"
+                    );
+                }
                 if (resolvedRemoteVersion != null) {
                     updateManifestFields(activeVersionDir, resolvedRemoteVersion, Boolean.TRUE);
                 }
@@ -897,7 +907,9 @@ public class NightcordWebCacheManager {
 
     private Map<String, String> buildResponseHeaders(String mimeType, String assetPath) {
         Map<String, String> headers = new HashMap<>();
-        headers.put("Cache-Control", "no-store, no-cache, must-revalidate");
+        headers.put("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0");
+        headers.put("Pragma", "no-cache");
+        headers.put("Expires", "0");
         headers.put("Access-Control-Allow-Origin", "*");
         headers.put("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
         headers.put("Access-Control-Allow-Headers", "*");
@@ -2127,6 +2139,23 @@ public class NightcordWebCacheManager {
     }
 
     private static final class HttpRemoteTransport implements RemoteTransport {
+        private static final Pattern HASHED_VITE_ASSET_URL_PATTERN = Pattern.compile(
+            "^https://nightcord\\.esahhk\\.xyz/assets/[^/?#]+-[A-Za-z0-9_-]{6,}\\.[A-Za-z0-9]+$"
+        );
+
+        private static String appendLiveCacheBuster(String rawUrl) {
+            if (rawUrl == null || rawUrl.contains("?") || rawUrl.contains("version.json")) {
+                return rawUrl;
+            }
+            if (HASHED_VITE_ASSET_URL_PATTERN.matcher(rawUrl).matches()) {
+                return rawUrl;
+            }
+            if (rawUrl.startsWith(TRUSTED_ORIGIN + "/") || rawUrl.startsWith("https://raw.githubusercontent.com/")) {
+                return rawUrl + "?_nc_ts=" + System.currentTimeMillis() + "&_nc_n=" + NONCE_RANDOM.nextInt(1000000);
+            }
+            return rawUrl;
+        }
+
         @Override
         public byte[] fetchUrlBytes(
             String startUrl,
@@ -2134,7 +2163,7 @@ public class NightcordWebCacheManager {
             int connectTimeoutMs,
             int readTimeoutMs
         ) throws IOException {
-            URL currentUrl = new URL(startUrl);
+            URL currentUrl = new URL(appendLiveCacheBuster(startUrl));
             for (int hop = 0; hop < 4; hop++) {
                 HttpURLConnection conn = (HttpURLConnection) currentUrl.openConnection();
                 conn.setRequestMethod("GET");

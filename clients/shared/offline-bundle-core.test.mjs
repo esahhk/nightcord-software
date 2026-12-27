@@ -300,6 +300,25 @@ test('VersionedBundleStore checks GitHub version.json first and skips site reque
     assert.equal(offlineFallback.status, 'offline_cached');
     assert.equal(offlineFallback.canEnterApp, true);
     assert.equal(offlineFallback.remoteVersion, '2.7.2');
+
+    // 6. Stale CDN hit (version.json bumped to 2.7.7.1, but CDN still serves 2.7.2 HTML/assets) ->
+    //    MUST NOT overwrite current.json remoteVersion with 2.7.7.1, so next launch retries cleanly!
+    const staleCdnAttempt = await store.syncWithFetcher(
+      makeMockSite({ jsName: '/assets/index-272.js', cssName: '/assets/index-272.css' }),
+      { fetchVersionManifest: async () => Buffer.from('{"version":"2.7.7.1"}') },
+    );
+    assert.equal(staleCdnAttempt.status, 'update_failed_fallback');
+    assert.equal(staleCdnAttempt.canEnterApp, true);
+    assert.equal(staleCdnAttempt.remoteVersion, '2.7.2');
+    assert.equal((await store.readCurrentPointer())?.remoteVersion, '2.7.2');
+
+    const freshAfterPurge = await store.syncWithFetcher(
+      makeMockSite({ jsName: '/assets/index-2771.js', cssName: '/assets/index-2771.css' }),
+      { fetchVersionManifest: async () => Buffer.from('{"version":"2.7.7.1"}') },
+    );
+    assert.equal(freshAfterPurge.status, 'updated');
+    assert.equal(freshAfterPurge.remoteVersion, '2.7.7.1');
+    assert.equal((await store.readCurrentPointer())?.remoteVersion, '2.7.7.1');
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
